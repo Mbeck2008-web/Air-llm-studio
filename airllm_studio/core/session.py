@@ -45,6 +45,8 @@ class StudioSession:
         self.selected_repo: Optional[str] = None
         self.active_chat_id: Optional[str] = None
         self.busy = False
+        self._state_lock = threading.RLock()
+        self._cancel_requested = threading.Event()
         self._catalog_seeded = False
 
         chat = self.store.ensure_default()
@@ -496,10 +498,14 @@ class StudioSession:
     # ── chat ───────────────────────────────────────────────
 
     def stop(self) -> Dict[str, Any]:
-        self.engine.stop_generation()
-        self.busy = False
-        self._emit("status", message="Generation stopped")
-        self._emit("gen_done", text="", stopped=True)
+        with self._state_lock:
+            if not self.busy:
+                return {"ok": False, "error": "not busy"}
+            self._cancel_requested.set()
+            self.engine.stop_generation()
+        self._emit("status", message="Stopping generation…")
+        # Keep the session busy until the worker exits. Its finally path sends
+        # gen_done, preventing a second generation from overlapping the first.
         return {"ok": True}
 
     def send(
@@ -513,8 +519,11 @@ class StudioSession:
         text = (text or "").strip()
         if not text or not self.active_chat_id:
             return {"ok": False, "error": "empty"}
-        if self.busy:
-            return {"ok": False, "error": "busy"}
+        with self._state_lock:
+            if self.busy:
+                return {"ok": False, "error": "busy"}
+            self.busy = True
+            self._cancel_requested.clear()
 
         tokens, search, notes = clamp_generation(
             int(max_new_tokens if max_new_tokens is not None else self.cfg.default_max_tokens),
@@ -528,6 +537,8 @@ class StudioSession:
             if self.selected_repo:
                 ok, msg = self.memory_gate()
                 if not ok:
+                    with self._state_lock:
+                        self.busy = False
                     self._emit("error", message=msg)
                     return {"ok": False, "error": msg}
                 entry = self.models.get(self.selected_repo)
@@ -537,15 +548,29 @@ class StudioSession:
                 def after_load(ev: EngineEvent) -> None:
                     self._engine_event(ev)
                     if ev.kind == "done" and ev.message == "loaded":
-                        self._start_generation(
-                            text, temperature, tokens, top_p, search
-                        )
+                        with self._state_lock:
+                            cancelled = self._cancel_requested.is_set()
+                        if cancelled:
+                            self.engine.unload()
+                            with self._state_lock:
+                                self.busy = False
+                            self._emit("status", message="Model load cancelled")
+                            self._emit("gen_done", text="", stopped=True)
+                        else:
+                            self._start_generation(
+                                text, temperature, tokens, top_p, search
+                            )
+                    elif ev.kind == "error":
+                        with self._state_lock:
+                            self.busy = False
 
                 self.engine.load_async(
                     self.selected_repo, info=info, shards_path=shards, on_event=after_load
                 )
                 self._emit("status", message="Loading model, then sending…")
                 return {"ok": True, "loading": True}
+            with self._state_lock:
+                self.busy = False
             self._emit("error", message="Load a model before chatting")
             return {"ok": False, "error": "no model"}
 
@@ -560,6 +585,13 @@ class StudioSession:
         top_p: Optional[float],
         use_search: bool,
     ) -> None:
+        with self._state_lock:
+            if self._cancel_requested.is_set():
+                self.busy = False
+                self._emit("gen_done", text="", stopped=True)
+                return
+            self.engine.reset_stop_request()
+            self.busy = True
         assert self.active_chat_id
         chat_id = self.active_chat_id
         self.store.add_message(chat_id, Message(role="user", content=user_text))
@@ -583,12 +615,16 @@ class StudioSession:
             try:
                 final = self._agent_loop(chat_id, gen_cfg, offer_tools=offer)
                 self.store.update_last_assistant(chat_id, final)
-                self.busy = False
-                self._emit("gen_done", text=final, stopped=False, chat_id=chat_id)
+                with self._state_lock:
+                    stopped = self._cancel_requested.is_set()
+                    self.busy = False
+                self._emit("gen_done", text=final, stopped=stopped, chat_id=chat_id)
             except Exception as exc:
-                self.busy = False
+                with self._state_lock:
+                    stopped = self._cancel_requested.is_set()
+                    self.busy = False
                 self._emit("error", message=str(exc))
-                self._emit("gen_done", text=f"Error: {exc}", stopped=False, chat_id=chat_id)
+                self._emit("gen_done", text=f"Error: {exc}", stopped=stopped, chat_id=chat_id)
 
         threading.Thread(target=work, daemon=True, name="chat-gen").start()
 
@@ -616,7 +652,7 @@ class StudioSession:
 
         text = self.engine.generate(messages, gen_cfg=gen_cfg, on_event=on_event)
 
-        if offer_tools:
+        if offer_tools and not self.engine._stop.is_set():
             calls = extract_tool_calls(text)
             if calls:
                 # Don't keep the raw tool markup as the visible answer
