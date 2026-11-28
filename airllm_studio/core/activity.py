@@ -13,6 +13,9 @@ from typing import Any, Callable, Dict, List, Optional
 EmitFn = Callable[[Dict[str, Any]], None]
 
 FRAME_SIZE = 256
+# This is a visualization, not an activation export. Bound work per hook so
+# long contexts and wide hidden states do not add meaningful decode latency.
+MAX_ACTIVITY_SAMPLES = 16_384
 _MLX_ORIG_BLOCK_CALL = None
 
 
@@ -63,6 +66,14 @@ def _activation_field(hidden, size: int = FRAME_SIZE):
             return None
         t = t.flatten()
         n = int(t.numel())
+        if n <= 0:
+            return None
+        # Deterministic strided sampling caps interpolation work while keeping
+        # a representative activation field for the sidebar.
+        if n > MAX_ACTIVITY_SAMPLES:
+            step = int(math.ceil(n / MAX_ACTIVITY_SAMPLES))
+            t = t[::step][:MAX_ACTIVITY_SAMPLES]
+            n = int(t.numel())
         side = int(math.ceil(math.sqrt(n)))
         pad = side * side - n
         if pad:
