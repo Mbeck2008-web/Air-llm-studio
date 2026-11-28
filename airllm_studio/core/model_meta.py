@@ -483,7 +483,14 @@ def disk_space_warning(
     Return (ok_to_proceed, message).
     Preparation can need ~2x model size (original + split shards).
     """
-    need = (info.estimated_disk_gb or 10.0) * 2.2
+    if info.estimated_disk_gb is None or info.estimated_disk_gb <= 0:
+        return (
+            True,
+            "Model size is not known yet. AirLLM Studio will fetch repository "
+            "metadata and verify free disk space before downloading weights.",
+        )
+
+    need = info.estimated_disk_gb * 2.2
     if free_gb < need:
         return (
             False,
