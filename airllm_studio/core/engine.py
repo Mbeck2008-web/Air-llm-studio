@@ -58,6 +58,8 @@ class InferenceEngine:
         self._info: Optional[ModelInfo] = None
         self._status = EngineStatus.UNLOADED
         self._lock = threading.RLock()
+        # Prevent unload/reload from mutating a model while it is generating.
+        self._runtime_lock = threading.RLock()
         self._stop = threading.Event()
         self._demo = False
         self._layer_index = 0
@@ -111,6 +113,18 @@ class InferenceEngine:
         return t
 
     def load(
+        self,
+        repo_id: str,
+        info: Optional[ModelInfo] = None,
+        shards_path: Optional[str] = None,
+        on_event: Optional[EventCb] = None,
+    ) -> None:
+        with self._runtime_lock:
+            self._load_serialized(
+                repo_id, info=info, shards_path=shards_path, on_event=on_event
+            )
+
+    def _load_serialized(
         self,
         repo_id: str,
         info: Optional[ModelInfo] = None,
@@ -257,6 +271,10 @@ class InferenceEngine:
         emit("done", "loaded", repo_id=repo_id, demo=False)
 
     def unload(self) -> None:
+        with self._runtime_lock:
+            self._unload_serialized()
+
+    def _unload_serialized(self) -> None:
         with self._lock:
             if self._probe is not None:
                 try:
@@ -269,6 +287,10 @@ class InferenceEngine:
             self._repo_id = None
             self._status = EngineStatus.UNLOADED
             self._demo = False
+
+    def reset_stop_request(self) -> None:
+        """Clear a prior stop request before a new generation starts."""
+        self._stop.clear()
 
     def stop_generation(self) -> None:
         self._stop.set()
@@ -300,6 +322,21 @@ class InferenceEngine:
         return t
 
     def generate(
+        self,
+        messages: List[Dict[str, str]],
+        gen_cfg: Optional[GenerationConfig] = None,
+        on_event: Optional[EventCb] = None,
+    ) -> str:
+        with self._runtime_lock:
+            try:
+                return self._generate_serialized(
+                    messages, gen_cfg=gen_cfg, on_event=on_event
+                )
+            except Exception:
+                self._status = EngineStatus.ERROR
+                raise
+
+    def _generate_serialized(
         self,
         messages: List[Dict[str, str]],
         gen_cfg: Optional[GenerationConfig] = None,
@@ -520,8 +557,17 @@ class InferenceEngine:
 
         # Prefer HF TextIteratorStreamer for true per-token (or per-decode-piece) UI
         try:
-            from transformers import TextIteratorStreamer
+            from transformers import (
+                StoppingCriteria,
+                StoppingCriteriaList,
+                TextIteratorStreamer,
+            )
 
+            class _StopOnEvent(StoppingCriteria):
+                def __call__(self, input_ids, scores, **kwargs):
+                    return stop_event.is_set()
+
+            stop_event = self._stop
             streamer = TextIteratorStreamer(
                 tokenizer,
                 skip_prompt=True,
@@ -532,6 +578,7 @@ class InferenceEngine:
                 max_new_tokens=max_new,
                 do_sample=do_sample,
                 streamer=streamer,
+                stopping_criteria=StoppingCriteriaList([_StopOnEvent()]),
             )
             if do_sample:
                 gen_common["temperature"] = max(temp, 0.01)
@@ -597,7 +644,9 @@ class InferenceEngine:
                         f"Token {n}…",
                         status=EngineStatus.STREAMING_LAYER.value,
                     )
-            th.join(timeout=600)
+            # StoppingCriteria asks the model loop to exit; wait for that worker
+            # before returning so another generation never overlaps it.
+            th.join()
             if acc:
                 return acc.strip()
             if err_box:
