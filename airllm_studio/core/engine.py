@@ -180,7 +180,7 @@ class InferenceEngine:
 
             cfg = AutoConfig.from_pretrained(
                 repo_id,
-                trust_remote_code=True,
+                trust_remote_code=bool(self.cfg.trust_remote_code),
                 token=self.cfg.hf_token or None,
             )
             if is_moe_config(cfg):
