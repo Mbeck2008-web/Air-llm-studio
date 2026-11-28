@@ -281,6 +281,7 @@
     $("set-tools").checked = !!c.tools_enabled;
     $("set-search").checked = !!c.web_search_enabled;
     $("set-demo").checked = !!c.demo_mode;
+    $("set-remote-code").checked = !!c.trust_remote_code;
   }
 
   function renderActivityIdle(snap) {
@@ -647,6 +648,7 @@
         tools_enabled: $("set-tools").checked,
         web_search_enabled: $("set-search").checked,
         demo_mode: $("set-demo").checked,
+        trust_remote_code: $("set-remote-code").checked,
       };
       const tok = $("set-token").value.trim();
       if (tok) data.hf_token = tok;
