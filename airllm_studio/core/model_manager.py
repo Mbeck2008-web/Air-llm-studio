@@ -384,18 +384,25 @@ class ModelManager:
         variant_label: str = "",
         base_repo_id: Optional[str] = None,
     ) -> threading.Thread:
-        # Clear any previous pause so resume works
-        flag = threading.Event()
-        self._pause_flags[repo_id] = flag
+        # Only one worker may manipulate a repo's HF cache and shard directory
+        # at a time. A double-click or a repeated bridge call reuses that worker.
+        with self._lock:
+            active = self._active_threads.get(repo_id)
+            if active is not None:
+                return active
 
-        job = self.jobs.get(repo_id) or DownloadJob(repo_id=repo_id)
-        job.repo_id = repo_id
-        job.status = "downloading"
-        job.compression = compression
-        job.variant_label = variant_label
-        job.base_repo_id = base_repo_id
-        job.error = None
-        self.jobs.upsert(job)
+            # Clear any previous pause so resume works.
+            flag = threading.Event()
+            self._pause_flags[repo_id] = flag
+
+            job = self.jobs.get(repo_id) or DownloadJob(repo_id=repo_id)
+            job.repo_id = repo_id
+            job.status = "downloading"
+            job.compression = compression
+            job.variant_label = variant_label
+            job.base_repo_id = base_repo_id
+            job.error = None
+            self.jobs.upsert(job)
 
         def work() -> None:
             try:
@@ -438,11 +445,22 @@ class ModelManager:
                 if on_error:
                     on_error(f"{exc}\n{tb}")
             finally:
-                self._active_threads.pop(repo_id, None)
+                with self._lock:
+                    if self._active_threads.get(repo_id) is threading.current_thread():
+                        self._active_threads.pop(repo_id, None)
 
         t = threading.Thread(target=work, daemon=True, name=f"prepare-{repo_id}")
-        self._active_threads[repo_id] = t
-        t.start()
+        with self._lock:
+            # Close the gap between the initial duplicate check and registration.
+            active = self._active_threads.get(repo_id)
+            if active is not None:
+                return active
+            self._active_threads[repo_id] = t
+            try:
+                t.start()
+            except Exception:
+                self._active_threads.pop(repo_id, None)
+                raise
         return t
 
     def download_and_prepare(
