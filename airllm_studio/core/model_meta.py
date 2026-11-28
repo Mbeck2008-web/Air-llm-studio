@@ -264,9 +264,22 @@ def parse_model_info(
 
     # Parameter count and checkpoint size. A safetensors index stores its
     # aggregate weight-file byte count under metadata.total_size.
-    info.dtype = str(
-        config.get("torch_dtype") or config.get("dtype") or "float16"
+    quant_config = config.get("quantization_config") or {}
+    if not isinstance(quant_config, dict):
+        quant_config = {}
+    quant_bits = _first(
+        quant_config.get("bits"),
+        quant_config.get("wbits"),
+        config.get("bits"),
     )
+    if quant_config.get("load_in_4bit") or quant_bits == 4:
+        info.dtype = "int4"
+    elif quant_config.get("load_in_8bit") or quant_bits == 8:
+        info.dtype = "int8"
+    else:
+        info.dtype = str(
+            config.get("torch_dtype") or config.get("dtype") or "float16"
+        )
     bytes_per_param = _weight_bytes_per_param(config, info.dtype)
     checkpoint_bytes = _checkpoint_size_bytes(safetensors_metadata)
 
