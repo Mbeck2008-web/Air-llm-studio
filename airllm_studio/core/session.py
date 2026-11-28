@@ -64,6 +64,7 @@ class StudioSession:
                 "tools_enabled": bool(self.cfg.tools_enabled),
                 "web_search_enabled": bool(self.cfg.web_search_enabled),
                 "hf_token_set": bool(self.cfg.hf_token),
+                "trust_remote_code": bool(self.cfg.trust_remote_code),
                 "default_temperature": self.cfg.default_temperature,
                 "default_max_tokens": self.cfg.default_max_tokens,
                 "default_top_p": self.cfg.default_top_p,
@@ -206,6 +207,7 @@ class StudioSession:
     def save_settings(self, data: Dict[str, Any]) -> Dict[str, Any]:
         allowed = {
             "hf_token",
+            "trust_remote_code",
             "default_temperature",
             "default_max_tokens",
             "default_top_p",
