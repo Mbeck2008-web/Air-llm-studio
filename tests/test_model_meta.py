@@ -95,7 +95,8 @@ class TestCheckpointAwareMetadata(unittest.TestCase):
             ModelInfo(repo_id="example-org/unknown-model"), free_gb=1.0
         )
         self.assertTrue(ok)
-        self.assertIn("check free disk space", message)
+        self.assertIn("repository size", message)
+        self.assertIn("before downloading weights", message)
 
 
 class TestActualRepositoryDiskPreflight(unittest.TestCase):
