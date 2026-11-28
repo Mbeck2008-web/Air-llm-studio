@@ -80,6 +80,61 @@ def _first(*values: Any) -> Any:
     return None
 
 
+def _weight_bytes_per_param(config: Optional[Dict[str, Any]] = None, dtype: Any = None) -> float:
+    """Best-effort storage bytes per parameter for common checkpoint formats."""
+    config = config or {}
+    quant = config.get("quantization_config") or {}
+    if not isinstance(quant, dict):
+        quant = {}
+
+    if quant.get("load_in_4bit"):
+        return 0.5
+    if quant.get("load_in_8bit"):
+        return 1.0
+
+    bits = _first(
+        quant.get("bits"),
+        quant.get("wbits"),
+        config.get("bits"),
+    )
+    try:
+        bits_value = int(bits) if bits is not None else None
+    except (TypeError, ValueError, OverflowError):
+        bits_value = None
+    if bits_value in (4, 8, 16, 32, 64):
+        return bits_value / 8.0
+
+    value = str(dtype or config.get("torch_dtype") or config.get("dtype") or "float16")
+    value = value.lower().replace("torch.", "").replace(" ", "")
+    if any(x in value for x in ("float64", "fp64", "double")):
+        return 8.0
+    if any(x in value for x in ("float32", "fp32", "int32")):
+        return 4.0
+    if any(x in value for x in ("float8", "fp8", "int8", "uint8", "8bit")):
+        return 1.0
+    if any(x in value for x in ("int4", "uint4", "4bit", "nf4", "fp4")):
+        return 0.5
+    # FP16, BF16 and unknown floating formats default to 2 bytes.
+    return 2.0
+
+
+def _checkpoint_size_bytes(metadata: Optional[Dict[str, Any]]) -> Optional[int]:
+    """Read the aggregate byte count from a safetensors index, when present."""
+    if not isinstance(metadata, dict):
+        return None
+    candidates = [metadata, metadata.get("metadata")]
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        try:
+            size = int(candidate.get("total_size") or 0)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if size > 0:
+            return size
+    return None
+
+
 def _guess_params_from_name(repo_id: str) -> Optional[float]:
     """Parse common size tags from model names (e.g. 70B, 235B-A22B, 8x7B, 671B)."""
     name = repo_id.split("/")[-1]
@@ -131,6 +186,8 @@ def parse_model_info(
         config.get("n_embd"),
     )
     info.intermediate_size = _first(
+        config.get("moe_intermediate_size"),
+        config.get("expert_intermediate_size"),
         config.get("intermediate_size"),
         config.get("ffn_dim"),
         config.get("n_inner"),
@@ -188,22 +245,24 @@ def parse_model_info(
     else:
         info.is_moe = False
 
-    # Parameter count
-    raw = None
-    if safetensors_metadata and "total_size" in safetensors_metadata:
-        # bytes → rough param count at fp16
-        pass
-    for key in ("num_parameters", "n_params", "total_params"):
-        if key in config:
-            raw = int(config[key])
-            break
+    # Parameter count and checkpoint size. A safetensors index stores its
+    # aggregate weight-file byte count under metadata.total_size.
+    info.dtype = str(
+        config.get("torch_dtype") or config.get("dtype") or "float16"
+    )
+    bytes_per_param = _weight_bytes_per_param(config, info.dtype)
+    checkpoint_bytes = _checkpoint_size_bytes(safetensors_metadata)
 
-    if raw is None and safetensors_metadata:
-        # HF sometimes puts parameter count in safetensors index metadata
-        meta = safetensors_metadata.get("metadata") or safetensors_metadata
-        if isinstance(meta, dict) and "total_size" in meta:
-            # not params — skip
-            pass
+    raw = None
+    for key in ("num_parameters", "n_params", "total_params"):
+        if config.get(key) is not None:
+            try:
+                candidate = int(config[key])
+            except (TypeError, ValueError, OverflowError):
+                continue
+            if candidate > 0:
+                raw = candidate
+                break
 
     if raw is not None:
         info.total_params_raw = raw
@@ -215,22 +274,48 @@ def parse_model_info(
             info.total_params_raw = int(guessed * 1e9)
             info.notes.append("Parameter count inferred from model name")
         elif info.num_layers and info.hidden_size:
-            # Rough dense estimate: ~12 * L * H^2
-            est = 12 * info.num_layers * (info.hidden_size ** 2)
-            if info.vocab_size and info.hidden_size:
-                est += info.vocab_size * info.hidden_size * 2
+            layers = int(info.num_layers)
+            hidden = int(info.hidden_size)
+            if info.intermediate_size:
+                intermediate = int(info.intermediate_size)
+                attention_params = 4 * hidden * hidden
+                mlp_params = 3 * hidden * intermediate
+                if info.is_moe and info.num_experts:
+                    # The checkpoint contains every expert, not just top-k.
+                    expert_count = int(info.num_experts) + int(info.shared_experts or 0)
+                    per_layer = attention_params + expert_count * mlp_params
+                    info.notes.append(
+                        "MoE parameter count estimated using all routed and shared experts"
+                    )
+                else:
+                    per_layer = attention_params + mlp_params
+                est = layers * per_layer
+            else:
+                # Conservative fallback when intermediate dimensions are absent.
+                est = 12 * layers * (hidden ** 2)
+            if info.vocab_size and hidden:
+                # Embedding + lm_head; tied embeddings can make this an overestimate.
+                est += int(info.vocab_size) * hidden * 2
             info.total_params_raw = int(est)
             info.total_params = est / 1e9
             info.notes.append("Parameter count roughly estimated from architecture")
+        elif checkpoint_bytes:
+            # Estimate parameter count only to improve memory guidance. The
+            # checkpoint byte total remains the preferred disk-size estimate.
+            inferred = int(checkpoint_bytes / max(bytes_per_param, 0.125))
+            info.total_params_raw = inferred
+            info.total_params = inferred / 1e9
+            info.notes.append("Parameter count inferred from checkpoint size and dtype")
 
-    # Disk estimate (fp16 weights; AirLLM split roughly doubles peak disk during prep)
-    if info.total_params is not None:
-        info.estimated_disk_gb = info.total_params * 2.0  # fp16
-        if info.is_moe:
-            # MoE checkpoints still store all experts
-            pass
+    if checkpoint_bytes:
+        info.estimated_disk_gb = checkpoint_bytes / (1024 ** 3)
+        info.notes.append("Disk size read from safetensors index metadata")
+    elif info.total_params is not None:
+        info.estimated_disk_gb = info.total_params * bytes_per_param
 
-    info.estimated_airllm_memory_gb = estimate_airllm_memory_gb(info)
+    info.estimated_airllm_memory_gb = estimate_airllm_memory_gb(
+        info, bytes_per_param=bytes_per_param
+    )
     return info
 
 
@@ -255,7 +340,7 @@ def available_memory_gb() -> float:
 
 
 def estimate_full_load_memory_gb(
-    info: ModelInfo, bytes_per_param: float = 2.0
+    info: ModelInfo, bytes_per_param: Optional[float] = None
 ) -> float:
     """
     Peak memory if the whole model is loaded at once (AirLLM off).
@@ -273,6 +358,8 @@ def estimate_full_load_memory_gb(
         else:
             params_b = 7.0
 
+    if bytes_per_param is None:
+        bytes_per_param = _weight_bytes_per_param(dtype=info.dtype)
     weights_gb = params_b * bytes_per_param  # billions of params * bytes → GB-ish
     # params_b is in billions; each param is bytes_per_param bytes
     # total bytes = params_b * 1e9 * bytes_per_param → GB = params_b * bytes_per_param
@@ -333,13 +420,17 @@ def can_load_without_airllm(
     )
 
 
-def estimate_airllm_memory_gb(info: ModelInfo, bytes_per_param: float = 2.0) -> float:
+def estimate_airllm_memory_gb(
+    info: ModelInfo, bytes_per_param: Optional[float] = None
+) -> float:
     """
     Rough peak unified-memory estimate for AirLLM streaming.
 
     AirLLM keeps ~1 layer (or active experts for MoE) in memory, plus KV cache headroom.
     This is intentionally conservative-simple for UI guidance, not a hard guarantee.
     """
+    if bytes_per_param is None:
+        bytes_per_param = _weight_bytes_per_param(dtype=info.dtype)
     if info.num_layers and info.hidden_size and info.intermediate_size:
         # One transformer block ~ 4*H^2 (attn) + 3*H*I (MLP) parameters
         h, i = info.hidden_size, info.intermediate_size
