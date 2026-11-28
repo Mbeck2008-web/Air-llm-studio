@@ -6,6 +6,7 @@ import os
 import stat
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -99,25 +100,50 @@ class TestDownloadWorkerLifecycle(_ManagerTestCase):
         self.assertFalse(first.is_alive())
         self.assertEqual(calls, ["test-org/test-model"])
 
-    def test_delete_waits_for_worker_before_cleaning_metadata(self) -> None:
+    def test_delete_waits_for_worker_and_blocks_new_preparation(self) -> None:
         started = threading.Event()
+        release = threading.Event()
 
         def fake_prepare(repo_id, on_progress=None, compression=None, variant_label="", pause_event=None):
             started.set()
             self.assertTrue(pause_event.wait(timeout=5))
+            self.assertTrue(release.wait(timeout=5))
             raise DownloadPaused(repo_id)
 
         self.manager.download_and_prepare = fake_prepare
-        worker = self.manager.download_and_prepare_async("test-org/test-model")
+        repo_id = "test-org/test-model"
+        worker = self.manager.download_and_prepare_async(repo_id)
         self.assertTrue(started.wait(timeout=2), "worker did not start")
 
-        result = self.manager.delete_download("test-org/test-model", delete_cache=False)
+        result = {}
+
+        def delete() -> None:
+            result["summary"] = self.manager.delete_download(repo_id, delete_cache=False)
+
+        deleting = threading.Thread(target=delete, daemon=True)
+        deleting.start()
+        deadline = time.monotonic() + 3
+        while time.monotonic() < deadline:
+            with self.manager._lock:
+                deleting_now = repo_id in self.manager._deleting_repos
+            if deleting_now:
+                break
+            time.sleep(0.01)
+        self.assertTrue(deleting_now, "deletion guard was not installed")
+
+        with self.assertRaises(RuntimeError):
+            self.manager.download_and_prepare_async(repo_id)
+
+        release.set()
+        deleting.join(timeout=5)
         worker.join(timeout=1)
 
+        self.assertFalse(deleting.is_alive())
         self.assertFalse(worker.is_alive())
-        self.assertEqual(result["repo_id"], "test-org/test-model")
-        self.assertIsNone(self.manager.jobs.get("test-org/test-model"))
-        self.assertNotIn("test-org/test-model", self.manager._active_threads)
+        self.assertEqual(result["summary"]["repo_id"], repo_id)
+        self.assertIsNone(self.manager.jobs.get(repo_id))
+        self.assertNotIn(repo_id, self.manager._active_threads)
+        self.assertNotIn(repo_id, self.manager._deleting_repos)
 
 
 class TestSessionStopSemantics(unittest.TestCase):
