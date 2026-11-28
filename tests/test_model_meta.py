@@ -27,15 +27,14 @@ class TestCheckpointAwareMetadata(unittest.TestCase):
                 "num_hidden_layers": 32,
                 "hidden_size": 4096,
                 "intermediate_size": 11008,
+                "max_position_embeddings": 131072,
                 "torch_dtype": "bfloat16",
             },
             {"metadata": {"total_size": checkpoint_bytes, "format": "pt"}},
         )
 
         self.assertEqual(info.dtype, "bfloat16")
-        self.assertEqual(info.context_length, 131072 if "max_position_embeddings" in {
-            "max_position_embeddings": 131072
-        } else None)
+        self.assertEqual(info.context_length, 131072)
         self.assertAlmostEqual(info.estimated_disk_gb or 0, 6.0, places=5)
         self.assertTrue(
             any("safetensors index metadata" in note for note in info.notes)
