@@ -412,7 +412,8 @@ class InferenceEngine:
         tokenizer_limit = read_value(
             {"model_max_length": getattr(tokenizer, "model_max_length", None)}
         )
-        return tokenizer_limit or 8192
+        # Unknown contexts should fail safe rather than assuming a long window.
+        return tokenizer_limit or 4096
 
     def _airllm_generate(
         self,
