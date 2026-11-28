@@ -47,7 +47,7 @@ class TestPrivateAtomicSettings(unittest.TestCase):
             cfg = AppConfig(
                 data_dir=Path(tmp),
                 hf_token="hf_test_secret",
-                trust_remote_code=False,
+                trust_remote_code=True,
             )
             cfg.save()
 
@@ -55,7 +55,8 @@ class TestPrivateAtomicSettings(unittest.TestCase):
             self.assertTrue(path.is_file())
             loaded = AppConfig.from_dict(__import__("json").loads(path.read_text(encoding="utf-8")))
             self.assertEqual(loaded.hf_token, "hf_test_secret")
-            self.assertFalse(loaded.trust_remote_code)
+            self.assertTrue(loaded.trust_remote_code)
+            self.assertFalse(AppConfig(data_dir=Path(tmp)).trust_remote_code)
 
             if os.name == "posix":
                 mode = stat.S_IMODE(path.stat().st_mode)
@@ -170,6 +171,40 @@ class TestSessionStopSemantics(unittest.TestCase):
         self.assertFalse(
             any(event.get("kind") == "gen_done" for event in self.session.drain_events())
         )
+
+    def test_delete_unloads_active_model_before_deleting_its_shards(self) -> None:
+        repo_id = "test-org/test-model"
+        order = []
+        deleted = threading.Event()
+
+        class FakeEngine:
+            loaded_repo = repo_id
+            status = "ready"
+            model_info = None
+            is_loaded = True
+
+            def stop_generation(self):
+                order.append("stop")
+
+            def unload(self):
+                order.append("unload")
+                self.loaded_repo = None
+
+        self.session.engine = FakeEngine()
+        self.session.busy = True
+        self.session.selected_repo = repo_id
+
+        def fake_delete(model_repo, delete_cache=True):
+            order.append("delete")
+            deleted.set()
+            return {"repo_id": model_repo, "freed_gb": 1.0}
+
+        self.session.models.delete_download = fake_delete
+        self.session.delete_download(repo_id)
+
+        self.assertTrue(deleted.wait(timeout=3), "delete worker did not finish")
+        self.assertEqual(order, ["stop", "unload", "delete"])
+        self.assertIsNone(self.session.selected_repo)
 
     def test_invalid_model_ids_are_rejected_at_the_session_boundary(self) -> None:
         added = self.session.add_repo("../not-a-model")
