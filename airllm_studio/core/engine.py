@@ -370,6 +370,50 @@ class InferenceEngine:
 
         return self._airllm_generate(prompt, gen_cfg, emit)
 
+    def _context_limit(self, model, tokenizer) -> int:
+        """Resolve a realistic context limit from model metadata and tokenizer."""
+        keys = (
+            "max_position_embeddings",
+            "max_sequence_length",
+            "max_seq_len",
+            "seq_length",
+            "n_positions",
+            "model_max_length",
+        )
+
+        def read_value(source):
+            if source is None:
+                return None
+            for key in keys:
+                try:
+                    value = (
+                        source.get(key)
+                        if isinstance(source, dict)
+                        else getattr(source, key, None)
+                    )
+                    parsed = int(value) if value is not None else None
+                except (TypeError, ValueError, OverflowError):
+                    continue
+                # HF tokenizers sometimes use an enormous sentinel to mean
+                # "no tokenizer-specific limit".
+                if parsed is not None and 1 < parsed <= 10_000_000:
+                    return parsed
+            return None
+
+        for source in (
+            self._info.raw_config if self._info else None,
+            getattr(model, "config", None),
+            getattr(getattr(model, "model", None), "config", None),
+        ):
+            value = read_value(source)
+            if value:
+                return value
+
+        tokenizer_limit = read_value(
+            {"model_max_length": getattr(tokenizer, "model_max_length", None)}
+        )
+        return tokenizer_limit or 8192
+
     def _airllm_generate(
         self,
         prompt: str,
@@ -402,16 +446,49 @@ class InferenceEngine:
                 status=EngineStatus.STREAMING_EXPERT.value,
             )
 
-        max_length = min(len(prompt) + gen_cfg.max_new_tokens * 4, 8192)
-        input_tokens = tokenizer(
-            [prompt],
-            return_tensors="np",
-            return_attention_mask=False,
-            truncation=True,
-            max_length=max(256, max_length // 2),
-            padding=False,
-        )
+        context_limit = self._context_limit(model, tokenizer)
+        max_new = max(1, min(int(gen_cfg.max_new_tokens), context_limit - 1))
+        prompt_budget = max(1, context_limit - max_new)
+        if max_new != int(gen_cfg.max_new_tokens):
+            emit(
+                "progress",
+                f"Generation capped at {max_new} tokens for this model's "
+                f"{context_limit:,}-token context window",
+            )
+
+        # Keep the newest turns and current user request when history is too
+        # long. The tokenizer default is often right-side truncation, which
+        # can silently discard the latest message.
+        old_truncation_side = getattr(tokenizer, "truncation_side", None)
+        changed_truncation_side = False
+        try:
+            if old_truncation_side is not None:
+                try:
+                    tokenizer.truncation_side = "left"
+                    changed_truncation_side = True
+                except Exception:
+                    emit("progress", "Tokenizer does not support left-side truncation")
+            input_tokens = tokenizer(
+                [prompt],
+                return_tensors="np",
+                return_attention_mask=False,
+                truncation=True,
+                max_length=prompt_budget,
+                padding=False,
+            )
+        finally:
+            if changed_truncation_side:
+                try:
+                    tokenizer.truncation_side = old_truncation_side
+                except Exception:
+                    pass
         input_ids = input_tokens["input_ids"]
+        effective_cfg = GenerationConfig(
+            temperature=gen_cfg.temperature,
+            max_new_tokens=max_new,
+            top_p=gen_cfg.top_p,
+            use_cache=gen_cfg.use_cache,
+        )
 
         self._status = EngineStatus.STREAMING_LAYER
         if self._probe is not None:
@@ -422,7 +499,7 @@ class InferenceEngine:
                 model,
                 tokenizer,
                 input_ids,
-                gen_cfg,
+                effective_cfg,
                 emit,
             )
         finally:
