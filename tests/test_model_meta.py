@@ -54,7 +54,7 @@ class TestCheckpointAwareMetadata(unittest.TestCase):
         self.assertEqual(info.dtype, "int4")
         self.assertAlmostEqual(
             info.estimated_disk_gb or 0,
-            (info.total_params_raw or 0) * 0.5 / (1024 ** 3),
+            (info.total_params_raw or 0) * 0.5 / 1e9,
             places=9,
         )
 
