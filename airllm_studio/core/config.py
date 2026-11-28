@@ -25,6 +25,7 @@ def _default_data_dir() -> Path:
 class AppConfig:
     data_dir: Path = field(default_factory=_default_data_dir)
     hf_token: str = ""
+    trust_remote_code: bool = False
     default_temperature: float = 0.7
     default_max_tokens: int = 512
     default_top_p: float = 0.9
@@ -75,6 +76,7 @@ class AppConfig:
             cfg.data_dir = Path(data["data_dir"])
         for key in (
             "hf_token",
+            "trust_remote_code",
             "default_temperature",
             "default_max_tokens",
             "default_top_p",
