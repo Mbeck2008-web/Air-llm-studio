@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
+from .persistence import atomic_write_json
+
 
 def _now() -> str:
     return datetime.now(timezone.utc).isoformat()
@@ -74,20 +76,16 @@ class DownloadJobStore:
                     j.status = "paused"
                     j.updated_at = _now()
                 self._jobs[j.repo_id] = j
-        except (json.JSONDecodeError, OSError, KeyError, TypeError):
+        except (json.JSONDecodeError, OSError, KeyError, TypeError, ValueError, AttributeError):
             self._jobs = {}
 
     def save(self) -> None:
         with self._lock:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "jobs": [j.to_dict() for j in self._jobs.values()],
                 "updated_at": _now(),
             }
-            tmp = self.path.with_suffix(".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
-            tmp.replace(self.path)
+            atomic_write_json(self.path, payload)
 
     def get(self, repo_id: str) -> Optional[DownloadJob]:
         return self._jobs.get(repo_id)
