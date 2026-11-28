@@ -76,6 +76,13 @@ class TestContextAwarePromptPreparation(unittest.TestCase):
             any("capped at 31 tokens" in message for _, message, _ in events)
         )
 
+    def test_unknown_context_uses_conservative_fallback(self) -> None:
+        engine = InferenceEngine()
+        model = object()
+        tokenizer = _RecordingTokenizer()
+
+        self.assertEqual(engine._context_limit(model, tokenizer), 4096)
+
     def test_context_is_discovered_from_model_config_when_repo_metadata_is_missing(self) -> None:
         engine = InferenceEngine()
         model = type("FakeModel", (), {"config": {"max_position_embeddings": 4096}})()
