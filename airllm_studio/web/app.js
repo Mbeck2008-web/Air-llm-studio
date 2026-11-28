@@ -520,7 +520,17 @@
       parseInt($("max-tok").value, 10),
       0.9,
       $("use-search").checked
-    );
+    ).then((result) => {
+      if (result && result.ok) {
+        setBusy(true);
+      } else {
+        setBusy(false);
+        if (result && result.error) $("status-line").textContent = result.error;
+      }
+    }).catch((err) => {
+      setBusy(false);
+      $("status-line").textContent = String(err);
+    });
   }
 
   function bind() {
@@ -560,7 +570,17 @@
         parseInt($("max-tok").value, 10),
         0.9,
         $("use-search").checked
-      );
+      ).then((result) => {
+        if (result && result.ok) {
+          setBusy(true);
+        } else {
+          setBusy(false);
+          if (result && result.error) $("status-line").textContent = result.error;
+        }
+      }).catch((err) => {
+        setBusy(false);
+        $("status-line").textContent = String(err);
+      });
     };
     $("btn-send").onclick = send;
     $("btn-stop").onclick = () => api.call("stop");
