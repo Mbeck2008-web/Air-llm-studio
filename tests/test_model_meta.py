@@ -33,9 +33,30 @@ class TestCheckpointAwareMetadata(unittest.TestCase):
         )
 
         self.assertEqual(info.dtype, "bfloat16")
+        self.assertEqual(info.context_length, 131072 if "max_position_embeddings" in {
+            "max_position_embeddings": 131072
+        } else None)
         self.assertAlmostEqual(info.estimated_disk_gb or 0, 6.0, places=5)
         self.assertTrue(
             any("safetensors index metadata" in note for note in info.notes)
+        )
+
+    def test_quantized_dtype_is_reflected_in_estimates(self) -> None:
+        info = parse_model_info(
+            "example-org/quantized-model",
+            {
+                "model_type": "llama",
+                "num_hidden_layers": 2,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "quantization_config": {"load_in_4bit": True},
+            },
+        )
+        self.assertEqual(info.dtype, "int4")
+        self.assertAlmostEqual(
+            info.estimated_disk_gb or 0,
+            (info.total_params_raw or 0) * 0.5 / (1024 ** 3),
+            places=9,
         )
 
     def test_top_level_total_size_is_also_supported(self) -> None:
