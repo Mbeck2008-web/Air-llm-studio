@@ -508,6 +508,7 @@ def estimate_airllm_memory_gb(
     """
     if bytes_per_param is None:
         bytes_per_param = _weight_bytes_per_param(dtype=info.dtype)
+    kv_gb = estimate_kv_cache_gb(info)
     if info.num_layers and info.hidden_size and info.intermediate_size:
         # One transformer block ~ 4*H^2 (attn) + 3*H*I (MLP) parameters
         h, i = info.hidden_size, info.intermediate_size
@@ -530,7 +531,6 @@ def estimate_airllm_memory_gb(
         if info.vocab_size and info.hidden_size:
             embed_gb = (info.vocab_size * info.hidden_size * bytes_per_param) / (1024 ** 3)
         overhead = 0.8  # runtime / activation baseline
-        kv_gb = estimate_kv_cache_gb(info)
         return round(
             max(layer_gb + min(embed_gb, 2.0) + overhead + kv_gb, 1.0),
             2,
@@ -540,21 +540,24 @@ def estimate_airllm_memory_gb(
     p = info.total_params or 7.0
     if info.is_moe:
         if p >= 600:
-            return 12.0
-        if p >= 200:
-            return 3.0
-        if p >= 30:
-            return 2.5
-        return 2.0
-    if p >= 400:
-        return 8.0
-    if p >= 70:
-        return 4.0
-    if p >= 30:
-        return 3.0
-    if p >= 13:
-        return 2.5
-    return 1.5
+            baseline = 12.0
+        elif p >= 200:
+            baseline = 3.0
+        elif p >= 30:
+            baseline = 2.5
+        else:
+            baseline = 2.0
+    elif p >= 400:
+        baseline = 8.0
+    elif p >= 70:
+        baseline = 4.0
+    elif p >= 30:
+        baseline = 3.0
+    elif p >= 13:
+        baseline = 2.5
+    else:
+        baseline = 1.5
+    return round(baseline + kv_gb, 2)
 
 
 def disk_space_warning(
