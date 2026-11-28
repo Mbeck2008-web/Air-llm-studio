@@ -443,7 +443,7 @@ class ModelManager:
                     self._entries[repo_id] = e
                     self._save()
                 if on_error:
-                    on_error(f"{exc}\\n{tb}")
+                    on_error(f"{exc}\n{tb}")
             finally:
                 with self._lock:
                     if self._active_threads.get(repo_id) is threading.current_thread():
@@ -635,6 +635,8 @@ class ModelManager:
             "pretrained_model_name_or_path": repo_id,
             "layer_shards_saving_path": str(shards_path),
         }
+        if self.cfg.trust_remote_code:
+            kwargs["trust_remote_code"] = True
         if self.cfg.hf_token:
             kwargs["hf_token"] = self.cfg.hf_token
         if use_compression:
