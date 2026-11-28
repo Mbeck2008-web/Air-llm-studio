@@ -63,6 +63,7 @@ Data: `~/Library/Application Support/AirLLMStudio/`
 - Dense models use AirLLM’s MLX path. MoE models use per-expert streaming (safetensors).
 - First prepare is slow and disk-heavy. Chat after that streams only the active layer / routed experts.
 - Prompt sizing follows the model's advertised context window and reserves space for the requested output. When a conversation is too long, older tokens are dropped first so the newest request remains in context.
+- Memory guidance includes an estimate for the KV cache. Long-context inference can consume substantial additional unified memory even when model weights are streamed.
 - Before downloading, AirLLM Studio checks available disk against Hugging Face checkpoint sizes when the Hub exposes them; safetensors index sizes are used when available.
 - Set a Hugging Face token in Settings for gated models.
 - Custom Hugging Face model code is **not trusted by default**. Only enable
