@@ -113,6 +113,27 @@ class TestCheckpointAwareMetadata(unittest.TestCase):
         self.assertTrue(info.is_moe)
         self.assertEqual(info.intermediate_size, 256)
 
+    def test_int4_checkpoint_disk_size_is_not_mistaken_for_fp16_parameter_count(self) -> None:
+        info = ModelInfo(
+            repo_id="example-org/int4-model",
+            dtype="int4",
+            estimated_disk_gb=8.0,
+        )
+        self.assertEqual(estimate_full_load_memory_gb(info), 10.0)
+
+    def test_quantization_bits_string_is_normalized(self) -> None:
+        info = parse_model_info(
+            "example-org/quantized-model",
+            {
+                "model_type": "llama",
+                "num_hidden_layers": 2,
+                "hidden_size": 64,
+                "intermediate_size": 128,
+                "quantization_config": {"bits": "4"},
+            },
+        )
+        self.assertEqual(info.dtype, "int4")
+
     def test_long_context_memory_estimate_includes_kv_cache(self) -> None:
         base = dict(
             repo_id="example-org/long-context-model",
