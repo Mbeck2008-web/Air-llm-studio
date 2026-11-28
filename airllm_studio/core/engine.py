@@ -558,6 +558,8 @@ class InferenceEngine:
             input_ids = input_ids.to(device)
 
         # Prefer HF TextIteratorStreamer for true per-token (or per-decode-piece) UI
+        th = None
+        acc = ""
         try:
             from transformers import (
                 StoppingCriteria,
@@ -630,7 +632,6 @@ class InferenceEngine:
 
             th = threading.Thread(target=_worker, daemon=True, name="hf-stream")
             th.start()
-            acc = ""
             n = 0
             for piece in streamer:
                 if self._stop.is_set():
@@ -654,7 +655,15 @@ class InferenceEngine:
             if err_box:
                 emit("progress", f"Streamer error: {err_box[0]}")
         except Exception as stream_exc:
+            # If iteration failed after the worker started, stop and join it
+            # before considering the manual fallback. Never run two generate()
+            # calls against the same model concurrently.
+            if th is not None and th.is_alive():
+                self._stop.set()
+                th.join()
             emit("progress", f"Streamer fallback: {stream_exc}")
+            if th is not None and acc:
+                return acc.strip()
 
         # Manual token-by-token loop (slower; real streaming if streamer unavailable)
         try:
