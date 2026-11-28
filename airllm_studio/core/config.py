@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
+import threading
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional
+
+
+_CONFIG_SAVE_LOCK = threading.RLock()
 
 
 def _default_data_dir() -> Path:
@@ -87,15 +93,51 @@ class AppConfig:
     def save(self) -> None:
         self.ensure_dirs()
         payload = self.to_dict()
-        # Don't write absolute secrets unnecessarily; still persist token if set
-        with open(self.settings_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, indent=2)
+        # settings.json can contain an HF token. Write a private temp file and
+        # atomically replace the previous settings so crashes cannot leave a
+        # partially-written JSON document behind.
+        with _CONFIG_SAVE_LOCK:
+            tmp_path: Optional[Path] = None
+            try:
+                with tempfile.NamedTemporaryFile(
+                    mode="w",
+                    encoding="utf-8",
+                    dir=str(self.data_dir),
+                    prefix=".settings-",
+                    suffix=".tmp",
+                    delete=False,
+                ) as f:
+                    tmp_path = Path(f.name)
+                    try:
+                        os.chmod(tmp_path, 0o600)
+                    except OSError:
+                        pass
+                    json.dump(payload, f, indent=2)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(str(tmp_path), str(self.settings_path))
+                try:
+                    os.chmod(self.settings_path, 0o600)
+                except OSError:
+                    pass
+            finally:
+                if tmp_path is not None:
+                    try:
+                        tmp_path.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     @classmethod
     def load(cls) -> "AppConfig":
         cfg = cls()
         if cfg.settings_path.exists():
             try:
+                # Settings may contain a Hugging Face access token. Tighten
+                # permissions on existing files created by older app versions.
+                try:
+                    os.chmod(cfg.settings_path, 0o600)
+                except OSError:
+                    pass
                 with open(cfg.settings_path, encoding="utf-8") as f:
                     data = json.load(f)
                 cfg = cls.from_dict(data)
