@@ -166,7 +166,7 @@ exec "$PY" -m airllm_studio.launch "$@"
                 "-",
                 str(dest),
             ],
-            check=False,
+            check=True,
             capture_output=True,
             text=True,
         )

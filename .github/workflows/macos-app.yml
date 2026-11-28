@@ -33,6 +33,9 @@ jobs:
           .venv/bin/python scripts/build_macos_app.py --release
           uname -m > dist/build-architecture.txt
           .venv/bin/python --version > dist/build-python.txt
+      - name: Smoke test embedded app launcher
+        run: |
+          "dist/AirLLM Studio.app/Contents/MacOS/AirLLMStudio" --smoke
       - name: Archive app
         run: ditto -c -k --sequesterRsrc --keepParent "dist/AirLLM Studio.app" "dist/AirLLM-Studio-macOS.zip"
       - name: Upload app artifact
