@@ -20,6 +20,7 @@ from .download_jobs import (
     delete_model_cache,
 )
 from .model_meta import ModelInfo, disk_space_warning, parse_model_info
+from .persistence import atomic_write_json
 
 # message, fraction 0-1 (-1 indeterminate), optional meta dict
 ProgressCb = Callable[[str, float, Optional[dict]], None]
@@ -140,8 +141,7 @@ class ModelManager:
                 "models": [e.to_dict() for e in self._entries.values()],
                 "updated_at": _now_iso(),
             }
-            with open(self.cfg.models_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+            atomic_write_json(self.cfg.models_path, payload)
 
     def _seed_examples_if_empty(self) -> None:
         """Seed featured catalog into the local library (listed, not downloaded)."""
