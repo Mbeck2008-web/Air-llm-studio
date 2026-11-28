@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import threading
 import traceback
@@ -23,6 +24,20 @@ from .model_meta import ModelInfo, disk_space_warning, parse_model_info
 # message, fraction 0-1 (-1 indeterminate), optional meta dict
 ProgressCb = Callable[[str, float, Optional[dict]], None]
 StatusCb = Callable[[str], None]
+
+
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+
+
+def validate_repo_id(repo_id: str) -> str:
+    """Validate a Hugging Face repo id before using it in paths or network calls."""
+    value = (repo_id or "").strip()
+    if not value or not _REPO_ID_RE.fullmatch(value):
+        raise ValueError(
+            "Invalid model repository id. Use a Hugging Face name such as "
+            "'organization/model-name'."
+        )
+    return value
 
 
 class DownloadPaused(Exception):
@@ -242,6 +257,7 @@ class ModelManager:
         self, repo_id: str, progress: Optional[ProgressCb] = None
     ) -> ModelInfo:
         """Fetch config.json from Hugging Face without downloading full weights."""
+        repo_id = validate_repo_id(repo_id)
         if progress:
             progress(f"Fetching config for {repo_id}…", 0.1)
         try:
@@ -313,10 +329,12 @@ class ModelManager:
 
     def pause_download(self, repo_id: str) -> None:
         """Request pause; worker checks flag and stops, cache is kept for resume."""
-        flag = self._pause_flags.get(repo_id)
-        if flag is None:
-            flag = threading.Event()
-            self._pause_flags[repo_id] = flag
+        repo_id = validate_repo_id(repo_id)
+        with self._lock:
+            flag = self._pause_flags.get(repo_id)
+            if flag is None:
+                flag = threading.Event()
+                self._pause_flags[repo_id] = flag
         flag.set()
         self.jobs.update(repo_id, status="paused")
         with self._lock:
@@ -355,8 +373,16 @@ class ModelManager:
         *,
         delete_cache: bool = True,
     ) -> Dict[str, Any]:
-        """Stop job if running, remove job record, optionally wipe HF cache + shards."""
+        """Stop a job before removing its cache and shards."""
+        repo_id = validate_repo_id(repo_id)
         self.pause_download(repo_id)
+        with self._lock:
+            active = self._active_threads.get(repo_id)
+        # Cache deletion must not race a download or layer-split write. The
+        # session calls this method on a background thread, so joining here
+        # does not block the UI event loop.
+        if active is not None and active is not threading.current_thread():
+            active.join()
         self.jobs.remove(repo_id)
         with self._lock:
             e = self._entries.get(repo_id)
@@ -384,25 +410,8 @@ class ModelManager:
         variant_label: str = "",
         base_repo_id: Optional[str] = None,
     ) -> threading.Thread:
-        # Only one worker may manipulate a repo's HF cache and shard directory
-        # at a time. A double-click or a repeated bridge call reuses that worker.
-        with self._lock:
-            active = self._active_threads.get(repo_id)
-            if active is not None:
-                return active
-
-            # Clear any previous pause so resume works.
-            flag = threading.Event()
-            self._pause_flags[repo_id] = flag
-
-            job = self.jobs.get(repo_id) or DownloadJob(repo_id=repo_id)
-            job.repo_id = repo_id
-            job.status = "downloading"
-            job.compression = compression
-            job.variant_label = variant_label
-            job.base_repo_id = base_repo_id
-            job.error = None
-            self.jobs.upsert(job)
+        repo_id = validate_repo_id(repo_id)
+        flag = threading.Event()
 
         def work() -> None:
             try:
@@ -443,25 +452,40 @@ class ModelManager:
                     self._entries[repo_id] = e
                     self._save()
                 if on_error:
-                    on_error(f"{exc}\n{tb}")
+                    on_error(f"{exc}\\n{tb}")
             finally:
                 with self._lock:
                     if self._active_threads.get(repo_id) is threading.current_thread():
                         self._active_threads.pop(repo_id, None)
 
-        t = threading.Thread(target=work, daemon=True, name=f"prepare-{repo_id}")
+        # Register the pause flag, job and worker atomically. This prevents
+        # two simultaneous requests from replacing each other's Event.
         with self._lock:
-            # Close the gap between the initial duplicate check and registration.
             active = self._active_threads.get(repo_id)
             if active is not None:
                 return active
-            self._active_threads[repo_id] = t
+
+            self._pause_flags[repo_id] = flag
+            job = self.jobs.get(repo_id) or DownloadJob(repo_id=repo_id)
+            job.repo_id = repo_id
+            job.status = "downloading"
+            job.compression = compression
+            job.variant_label = variant_label
+            job.base_repo_id = base_repo_id
+            job.error = None
+            self.jobs.upsert(job)
+
+            worker = threading.Thread(
+                target=work, daemon=True, name=f"prepare-{repo_id}"
+            )
+            self._active_threads[repo_id] = worker
             try:
-                t.start()
+                worker.start()
             except Exception:
                 self._active_threads.pop(repo_id, None)
+                self._pause_flags.pop(repo_id, None)
                 raise
-        return t
+            return worker
 
     def download_and_prepare(
         self,
@@ -472,6 +496,7 @@ class ModelManager:
         pause_event: Optional[threading.Event] = None,
     ) -> LibraryEntry:
         """Download model and run AirLLM layer split (or demo simulate). Resumable via HF cache."""
+        repo_id = validate_repo_id(repo_id)
         import time
 
         t0 = time.time()
