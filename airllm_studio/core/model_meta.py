@@ -483,11 +483,19 @@ def disk_space_warning(
     Return (ok_to_proceed, message).
     Preparation can need ~2x model size (original + split shards).
     """
-    if info.estimated_disk_gb is None or info.estimated_disk_gb <= 0:
+    has_index_size = any(
+        "Disk size read from safetensors index metadata" in note
+        for note in info.notes
+    )
+    if (
+        info.estimated_disk_gb is None
+        or info.estimated_disk_gb <= 0
+        or not has_index_size
+    ):
         return (
             True,
-            "Model size is not known yet. AirLLM Studio will fetch repository "
-            "metadata and verify free disk space before downloading weights.",
+            "This is a preliminary model-size estimate. AirLLM Studio will "
+            "check the Hugging Face repository size before downloading weights.",
         )
 
     need = info.estimated_disk_gb * 2.2
