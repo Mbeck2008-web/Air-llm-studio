@@ -428,18 +428,19 @@ def estimate_full_load_memory_gb(
     fp16 weights ≈ 2 bytes/param; add KV / runtime headroom.
     MoE still needs all experts resident without AirLLM streaming.
     """
+    if bytes_per_param is None:
+        bytes_per_param = _weight_bytes_per_param(dtype=info.dtype)
+
     params_b = info.total_params
     if params_b is None and info.total_params_raw:
         params_b = info.total_params_raw / 1e9
     if params_b is None:
-        # Last resort from disk estimate
+        # Derive a parameter count using the checkpoint's actual weight dtype.
         if info.estimated_disk_gb:
-            params_b = info.estimated_disk_gb / 2.0
+            params_b = info.estimated_disk_gb / max(bytes_per_param, 0.125)
         else:
             params_b = 7.0
 
-    if bytes_per_param is None:
-        bytes_per_param = _weight_bytes_per_param(dtype=info.dtype)
     weights_gb = params_b * bytes_per_param  # billions of params * bytes → GB-ish
     # params_b is in billions; each param is bytes_per_param bytes
     # total bytes = params_b * 1e9 * bytes_per_param → GB = params_b * bytes_per_param
@@ -541,7 +542,10 @@ def estimate_airllm_memory_gb(
         )
 
     # Fallback from total size tables (AirLLM README ballparks)
-    p = info.total_params or 7.0
+    p = info.total_params
+    if p is None and info.estimated_disk_gb:
+        p = info.estimated_disk_gb / max(bytes_per_param, 0.125)
+    p = p or 7.0
     if info.is_moe:
         if p >= 600:
             baseline = 12.0
