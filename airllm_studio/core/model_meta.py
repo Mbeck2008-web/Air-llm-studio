@@ -18,6 +18,7 @@ class ModelInfo:
     intermediate_size: Optional[int] = None
     num_attention_heads: Optional[int] = None
     vocab_size: Optional[int] = None
+    context_length: Optional[int] = None
     architecture: str = "unknown"
     is_moe: bool = False
     num_experts: Optional[int] = None
@@ -39,6 +40,8 @@ class ModelInfo:
             lines.append(f"Parameters: {format_params(self.total_params)}")
         if self.num_layers is not None:
             lines.append(f"Layers: {self.num_layers}")
+        if self.context_length is not None:
+            lines.append(f"Context window: {self.context_length:,} tokens")
         if self.is_moe:
             if self.num_experts is not None:
                 lines.append(f"Experts: {self.num_experts}")
@@ -197,6 +200,20 @@ def parse_model_info(
         config.get("n_head"),
     )
     info.vocab_size = config.get("vocab_size")
+    context_value = _first(
+        config.get("max_position_embeddings"),
+        config.get("max_sequence_length"),
+        config.get("max_seq_len"),
+        config.get("seq_length"),
+        config.get("n_positions"),
+        config.get("model_max_length"),
+    )
+    try:
+        context_value = int(context_value) if context_value is not None else None
+    except (TypeError, ValueError, OverflowError):
+        context_value = None
+    if context_value is not None and 1 < context_value <= 10_000_000:
+        info.context_length = context_value
 
     # MoE detection across common families
     num_experts = _first(
