@@ -646,7 +646,7 @@ class ModelManager:
             from transformers import AutoConfig
 
             cfg = AutoConfig.from_pretrained(
-                repo_id, trust_remote_code=True, token=self.cfg.hf_token or None
+                repo_id, trust_remote_code=bool(self.cfg.trust_remote_code), token=self.cfg.hf_token or None
             )
             if is_moe_config(cfg):
                 from airllm_studio.core.airllm_moe import (
