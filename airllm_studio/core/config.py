@@ -31,6 +31,10 @@ class AppConfig:
     default_top_p: float = 0.9
     tools_enabled: bool = False
     web_search_enabled: bool = False
+    local_computer_enabled: bool = False
+    activity_visualization: bool = False
+    extensions_enabled: bool = False
+    approved_folders: list = field(default_factory=list)
     compression: Optional[str] = None  # None | "4bit" | "8bit"
     delete_original_after_split: bool = False
     demo_mode: bool = False  # force mock engine even if airllm is installed
@@ -82,6 +86,10 @@ class AppConfig:
             "default_top_p",
             "tools_enabled",
             "web_search_enabled",
+            "local_computer_enabled",
+            "activity_visualization",
+            "extensions_enabled",
+            "approved_folders",
             "compression",
             "delete_original_after_split",
             "demo_mode",
@@ -90,6 +98,8 @@ class AppConfig:
         ):
             if key in data:
                 setattr(cfg, key, data[key])
+        folders = getattr(cfg, "approved_folders", [])
+        cfg.approved_folders = [str(x) for x in folders if isinstance(x, str)][:64] if isinstance(folders, list) else []
         return cfg
 
     def save(self) -> None:

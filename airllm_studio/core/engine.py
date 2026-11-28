@@ -260,14 +260,17 @@ class InferenceEngine:
             args = getattr(model, "model_args", None)
             if args is not None and getattr(args, "n_layers", None):
                 self._layer_total = int(args.n_layers)
-            try:
-                from airllm_studio.core.activity import ActivityProbe
-
-                self._probe = ActivityProbe()
-                self._probe.attach(model)
-            except Exception as probe_exc:
-                emit("progress", f"Activity probe: {probe_exc}")
-                self._probe = None
+            self._probe = None
+            if bool(getattr(self.cfg, "activity_visualization", False)):
+                try:
+                    from airllm_studio.core.activity import ActivityProbe
+                    self._probe = ActivityProbe()
+                    self._probe.attach(model)
+                except Exception as probe_exc:
+                    emit("progress", f"Activity probe: {probe_exc}")
+                    self._probe = None
+            else:
+                emit("progress", "Performance mode: activation hooks disabled")
 
         emit("status", f"Model loaded: {repo_id}", status=self._status.value)
         emit("done", "loaded", repo_id=repo_id, demo=False)
@@ -554,15 +557,31 @@ class InferenceEngine:
 
         token_ids: List[int] = []
         acc = ""
+        import time
+        started = time.perf_counter()
+        last_emit = started
 
-        def push_delta() -> None:
-            nonlocal acc
-            text = tokenizer.decode(token_ids, skip_special_tokens=True)
-            if text != acc:
-                acc = text
-                emit("token", acc, full_text=acc)
+        def flush_tokens() -> None:
+            nonlocal acc, last_emit
+            if not token_ids:
+                return
+            decoded = tokenizer.decode(token_ids, skip_special_tokens=True)
+            if decoded != acc:
+                acc = decoded
+                emit("token", acc, full_text=acc, replace=True)
+            now = time.perf_counter()
+            rate = len(token_ids) / max(now - started, 1e-6)
+            emit(
+                "progress",
+                f"{len(token_ids)}/{max_new} tokens · {rate:.1f} tok/s",
+                tokens=len(token_ids),
+                tokens_per_second=rate,
+                status=EngineStatus.STREAMING_LAYER.value,
+            )
+            last_emit = now
 
-        # True per-token iterator (AirLLMLlamaMlx.model_generate)
+        # Decoding the entire growing token prefix for every token is quadratic.
+        # Batch decode and UI updates to reduce Python overhead during generation.
         if hasattr(model, "model_generate"):
             n = 0
             try:
@@ -577,18 +596,12 @@ class InferenceEngine:
                     if eos is not None and tid == eos:
                         break
                     token_ids.append(tid)
-                    push_delta()
                     n += 1
+                    now = time.perf_counter()
+                    if n % 4 == 0 or now - last_emit >= 0.12:
+                        flush_tokens()
                     if n >= max_new:
                         break
-                    if n == 1 or n % 2 == 0:
-                        emit(
-                            "progress",
-                            f"Token {n}/{max_new}",
-                            layer=n,
-                            total=max_new,
-                            status=EngineStatus.STREAMING_LAYER.value,
-                        )
             except Exception as mlx_exc:
                 emit("progress", f"MLX token stream error: {mlx_exc}")
                 if not token_ids:
@@ -596,6 +609,7 @@ class InferenceEngine:
                     text = out.strip() if isinstance(out, str) else str(out)
                     self._emit_tokenized(text, tokenizer, emit)
                     return text
+            flush_tokens()
             return acc.strip()
 
         out = model.generate(x, temperature=temp, max_new_tokens=max_new)
@@ -615,6 +629,7 @@ class InferenceEngine:
     ) -> str:
         """MoE / AirLLMBaseModel (PyTorch) — stream tokens via HF streamer."""
         import threading
+        import time
         import numpy as np
         import torch
 
@@ -659,6 +674,7 @@ class InferenceEngine:
             gen_common: Dict[str, Any] = dict(
                 max_new_tokens=max_new,
                 do_sample=do_sample,
+                use_cache=bool(gen_cfg.use_cache),
                 streamer=streamer,
                 stopping_criteria=StoppingCriteriaList([_StopOnEvent()]),
             )
@@ -711,24 +727,49 @@ class InferenceEngine:
             th = threading.Thread(target=_worker, daemon=True, name="hf-stream")
             th.start()
             n = 0
+            pending: List[str] = []
+            started = time.perf_counter()
+            last_flush = started
+
+            def flush_pending() -> None:
+                nonlocal acc, last_flush
+                if not pending:
+                    return
+                delta = "".join(pending)
+                pending.clear()
+                acc += delta
+                emit("token", delta, append=True)
+                last_flush = time.perf_counter()
+
             for piece in streamer:
                 if self._stop.is_set():
                     break
                 if not piece:
                     continue
-                acc += piece
-                emit("token", acc, full_text=acc)
+                pending.append(piece)
                 n += 1
-                if n == 1 or n % 2 == 0:
+                now = time.perf_counter()
+                if len(pending) >= 4 or now - last_flush >= 0.08:
+                    flush_pending()
+                if n == 1 or n % 16 == 0:
                     emit(
                         "progress",
-                        f"Token {n}…",
+                        f"Streaming · {n} decode chunks",
+                        chunks=n,
                         status=EngineStatus.STREAMING_LAYER.value,
                     )
+            flush_pending()
             # StoppingCriteria asks the model loop to exit; wait for that worker
             # before returning so another generation never overlaps it.
             th.join()
             if acc:
+                try:
+                    count = len(tokenizer.encode(acc, add_special_tokens=False))
+                    elapsed = max(time.perf_counter() - started, 1e-6)
+                    emit("progress", f"Approx. {count / elapsed:.1f} tok/s",
+                         tokens=count, tokens_per_second=count / elapsed)
+                except Exception:
+                    pass
                 return acc.strip()
             if err_box:
                 emit("progress", f"Streamer error: {err_box[0]}")
@@ -789,7 +830,8 @@ class InferenceEngine:
         gen_cfg: GenerationConfig,
         emit: Callable[..., None],
     ) -> str:
-        """Generate one token at a time so the UI updates per token."""
+        """Fallback token loop; uses KV caching when the model supports it."""
+        import time
         import torch
 
         target = model.model if hasattr(model, "model") else model
@@ -797,16 +839,39 @@ class InferenceEngine:
         acc = ""
         token_ids: List[int] = []
         eos = getattr(tokenizer, "eos_token_id", None)
+        past_key_values = None
+        cache_supported = bool(gen_cfg.use_cache)
+        started = time.perf_counter()
 
         for n in range(max_new):
             if self._stop.is_set():
                 break
-            with torch.no_grad():
-                out = target(input_ids=cur)
+            with torch.inference_mode():
+                if cache_supported and past_key_values is not None:
+                    out = target(
+                        input_ids=cur,
+                        past_key_values=past_key_values,
+                        use_cache=True,
+                    )
+                elif cache_supported:
+                    try:
+                        out = target(input_ids=cur, use_cache=True)
+                    except TypeError:
+                        cache_supported = False
+                        out = target(input_ids=cur)
+                else:
+                    out = target(input_ids=cur)
+
                 logits = out.logits[:, -1, :] if hasattr(out, "logits") else out[0][:, -1, :]
+                returned_cache = getattr(out, "past_key_values", None)
+                if returned_cache is not None:
+                    past_key_values = returned_cache
+                else:
+                    cache_supported = False
+                    past_key_values = None
+
                 if temp > 0.01:
                     probs = torch.softmax(logits / max(temp, 0.01), dim=-1)
-                    # top-p filter (lightweight)
                     sorted_probs, sorted_idx = torch.sort(probs, descending=True)
                     cumsum = torch.cumsum(sorted_probs, dim=-1)
                     mask = cumsum > gen_cfg.top_p
@@ -822,17 +887,24 @@ class InferenceEngine:
             if eos is not None and tid == eos:
                 break
             token_ids.append(tid)
-            acc = tokenizer.decode(token_ids, skip_special_tokens=True)
-            emit("token", acc, full_text=acc)
-            if n == 0 or (n + 1) % 2 == 0:
+            if (n + 1) % 4 == 0 or n + 1 == max_new:
+                acc = tokenizer.decode(token_ids, skip_special_tokens=True)
+                emit("token", acc, full_text=acc, replace=True)
+            if n == 0 or (n + 1) % 16 == 0:
+                elapsed = max(time.perf_counter() - started, 1e-6)
                 emit(
                     "progress",
-                    f"Token {n + 1}/{max_new}",
-                    layer=n + 1,
-                    total=max_new,
+                    f"Token {n + 1}/{max_new} · {(n + 1) / elapsed:.1f} tok/s",
+                    tokens=n + 1,
+                    tokens_per_second=(n + 1) / elapsed,
                     status=EngineStatus.STREAMING_LAYER.value,
                 )
-            cur = torch.cat([cur, next_id], dim=-1)
+            cur = next_id if past_key_values is not None else torch.cat([cur, next_id], dim=-1)
+        if token_ids:
+            final_text = tokenizer.decode(token_ids, skip_special_tokens=True)
+            if final_text != acc:
+                acc = final_text
+                emit("token", acc, full_text=acc, replace=True)
         return acc.strip()
 
     def _demo_generate(

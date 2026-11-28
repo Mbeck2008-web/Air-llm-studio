@@ -57,15 +57,54 @@ def build_app(dest: Path | None = None, *, release: bool = False) -> Path:
     py = Path(sys.prefix) / "bin" / "python3"
     if not py.is_file():
         py = Path(sys.executable).resolve()
-    (resources / "runtime.txt").write_text(str(py) + "\n", encoding="utf-8")
 
     import site
 
-    extra = []
-    for p in list(site.getsitepackages() or []) + [site.getusersitepackages()]:
-        if p and Path(p).is_dir():
-            extra.append(str(Path(p).resolve()))
-    (resources / "site-packages.txt").write_text("\n".join(extra) + "\n", encoding="utf-8")
+    # Embed framework-based macOS Python and its active environment packages.
+    if sys.platform == "darwin":
+        base = Path(sys.base_prefix).resolve()
+        framework = base.parent.parent
+        if framework.name != "Python.framework" or not (framework / "Versions").is_dir():
+            raise RuntimeError(
+                "Portable app builds require framework-based Python from python.org "
+                "or Homebrew. Use Python 3.11/3.12."
+            )
+        frameworks = contents / "Frameworks"
+        frameworks.mkdir(parents=True, exist_ok=True)
+        bundled_framework = frameworks / "Python.framework"
+        shutil.copytree(framework, bundled_framework, symlinks=True, dirs_exist_ok=True)
+        version_rel = base.relative_to(framework)
+        (resources / "python-home.txt").write_text(str(version_rel) + "\n", encoding="utf-8")
+        (resources / "runtime.txt").write_text(
+            str(Path("Python.framework") / version_rel / "bin" / "python3") + "\n",
+            encoding="utf-8",
+        )
+        bundled_sites = resources / "site-packages"
+        bundled_sites.mkdir(parents=True, exist_ok=True)
+        site_paths = list(site.getsitepackages() or [])
+        user_site = site.getusersitepackages()
+        if user_site:
+            site_paths.append(user_site)
+        copied = set()
+        for raw_path in site_paths:
+            source = Path(raw_path).expanduser()
+            if not source.is_dir():
+                continue
+            source = source.resolve()
+            if source in copied or "site-packages" not in source.parts:
+                continue
+            copied.add(source)
+            shutil.copytree(source, bundled_sites, symlinks=True, dirs_exist_ok=True)
+    else:
+        # Non-macOS development fallback for packaging unit tests.
+        (resources / "runtime.txt").write_text(str(py) + "\n", encoding="utf-8")
+        extra = []
+        for p in list(site.getsitepackages() or []) + [site.getusersitepackages()]:
+            if p and Path(p).is_dir():
+                extra.append(str(Path(p).resolve()))
+        (resources / "site-packages.txt").write_text(
+            "\n".join(extra) + "\n", encoding="utf-8"
+        )
 
     release_export = (
         "export AIRLLM_STUDIO_RELEASE=1\n" if release else ""
@@ -78,6 +117,7 @@ set -euo pipefail
 CONTENTS="$(cd "$(dirname "$0")/.." && pwd)"
 RES="$CONTENTS/Resources"
 PP="$RES/pythonpath"
+if [[ -d "$RES/site-packages" ]]; then PP="$RES/site-packages:$PP"; fi
 if [[ -f "$RES/site-packages.txt" ]]; then
   while IFS= read -r line; do
     [[ -n "$line" && -d "$line" ]] && PP="$PP:$line"
@@ -86,7 +126,17 @@ fi
 export PYTHONPATH="$PP${{PYTHONPATH:+:$PYTHONPATH}}"
 export AIRLLM_STUDIO_BUNDLE=1
 {release_export}PY=""
-if [[ -x "$RES/python/bin/python3" ]]; then
+if [[ -f "$RES/python-home.txt" ]]; then
+  PY_HOME_REL="$(cat "$RES/python-home.txt")"
+  PY_HOME="$CONTENTS/Frameworks/Python.framework/$PY_HOME_REL"
+  export PYTHONHOME="$PY_HOME"
+  export PYTHONNOUSERSITE=1
+  if [[ -x "$PY_HOME/bin/python3" ]]; then
+    PY="$PY_HOME/bin/python3"
+  else
+    PY="$(find "$PY_HOME/bin" -maxdepth 1 -type f -name 'python3.*' -perm -u+x | head -n 1)"
+  fi
+elif [[ -x "$RES/python/bin/python3" ]]; then
   PY="$RES/python/bin/python3"
 elif [[ -x "{py}" ]]; then
   PY="{py}"

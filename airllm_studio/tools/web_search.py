@@ -15,7 +15,16 @@ class WebSearchTool(BaseTool):
         self.max_results = max_results
 
     def run(self, arguments: str) -> ToolResult:
-        query = (arguments or "").strip().strip('"').strip("'")
+        raw = (arguments or "").strip()
+        if raw.startswith("{"):
+            try:
+                import json
+                payload = json.loads(raw)
+                query = str(payload.get("query") or payload.get("q") or "").strip()
+            except (ValueError, AttributeError):
+                query = ""
+        else:
+            query = raw.strip('"').strip("'")
         if not query:
             return ToolResult(success=False, output="Empty search query.")
 

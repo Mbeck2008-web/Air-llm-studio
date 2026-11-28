@@ -106,6 +106,7 @@ class TestAppBundleBuild(unittest.TestCase):
     def test_build_app_writes_plist_and_launcher(self) -> None:
         import os
         import plistlib
+        import sys
         import tempfile
 
         from airllm_studio.packaging import APP_BUNDLE_NAME, build_app
@@ -129,9 +130,16 @@ class TestAppBundleBuild(unittest.TestCase):
             launcher = exe.read_text(encoding="utf-8")
             self.assertIn("airllm_studio.launch", launcher)
             self.assertIn("PYTHONPATH", launcher)
-            sites = built / "Contents" / "Resources" / "site-packages.txt"
-            self.assertTrue(sites.is_file())
-            storekit = built / "Contents" / "Resources" / "Products.storekit"
+            resources = built / "Contents" / "Resources"
+            if sys.platform == "darwin":
+                self.assertTrue((resources / "python-home.txt").is_file())
+                self.assertTrue((built / "Contents" / "Frameworks" / "Python.framework").is_dir())
+                self.assertTrue((resources / "site-packages").is_dir())
+                self.assertIn("PYTHONHOME", launcher)
+            else:
+                sites = resources / "site-packages.txt"
+                self.assertTrue(sites.is_file())
+            storekit = resources / "Products.storekit"
             self.assertTrue(storekit.is_file())
             launcher = exe.read_text(encoding="utf-8")
             self.assertNotIn("AIRLLM_STUDIO_RELEASE=1", launcher)

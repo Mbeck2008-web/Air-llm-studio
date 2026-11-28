@@ -5,8 +5,8 @@ Developer ID distribution, or Mac App Store upload.
 
 ## Prerequisites
 
-- Apple Silicon Mac
-- Python 3.9+ (3.12 recommended) with project deps installed
+- macOS with a framework-based Python 3.11 or 3.12 (Homebrew or python.org); Apple Silicon recommended
+- Project dependencies installed in the active environment; use the `airllm` extra to include MLX / PyTorch
 - Xcode Command Line Tools (`codesign`, `productbuild` as needed)
 
 ```bash
@@ -17,6 +17,13 @@ pip install -e .
 python3 scripts/build_macos_app.py
 open "dist/AirLLM Studio.app"
 ```
+
+On macOS, the builder embeds the matching Python.framework and copies the
+active environment's installed site-packages into the app. This removes the
+old dependency on absolute Python / package paths from the build machine.
+Build one app per CPU architecture (arm64 or x86_64). The full MLX / PyTorch
+bundle can be several gigabytes. The local build remains ad-hoc signed;
+Developer ID signing and notarization are still required for distribution.
 
 Data and IAP entitlement files live under:
 
@@ -60,9 +67,9 @@ codesign --force --deep --options runtime \
 
 3. Notarize and staple (`notarytool` / `stapler`) before distributing DMGs.
 
-Assumptions: you embed or ship a relocatable CPython under
-`Contents/Resources/python/` for machines without your build interpreter;
-until then the launcher uses the Python recorded at build time.
+The portable builder embeds a framework-based Python under
+`Contents/Frameworks/Python.framework/` and loads its bundled dependencies
+from `Contents/Resources/site-packages/`.
 
 ## 3. Mac App Store (MAS)
 

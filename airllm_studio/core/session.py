@@ -18,6 +18,8 @@ from airllm_studio.billing import (
 )
 from airllm_studio.core.chat_store import ChatStore, Message
 from airllm_studio.core.config import AppConfig, get_config, update_config
+from airllm_studio.core.approvals import ApprovalBroker
+from airllm_studio.tools.extensions import install_extension
 from airllm_studio.core.engine import EngineEvent, GenerationConfig, InferenceEngine
 from airllm_studio.core.engine import extract_tool_calls
 from airllm_studio.core.model_manager import ModelManager, validate_repo_id
@@ -38,10 +40,9 @@ class StudioSession:
         self.engine = InferenceEngine()
         self.engine.cfg = self.cfg
         self.iap = make_store(self.cfg.data_dir)
-        self.tools = get_default_registry(
-            web_search=self._tools_allowed()
-        )
         self.events: queue.Queue = queue.Queue()
+        self.approvals = ApprovalBroker(self._emit)
+        self.tools = self._build_tool_registry()
         self.selected_repo: Optional[str] = None
         self.active_chat_id: Optional[str] = None
         self.busy = False
@@ -65,6 +66,11 @@ class StudioSession:
                 "demo_mode": bool(self.cfg.demo_mode),
                 "tools_enabled": bool(self.cfg.tools_enabled),
                 "web_search_enabled": bool(self.cfg.web_search_enabled),
+                "local_computer_enabled": bool(self.cfg.local_computer_enabled),
+                "activity_visualization": bool(self.cfg.activity_visualization),
+                "extensions_enabled": bool(self.cfg.extensions_enabled),
+                "approved_folders": list(self.cfg.approved_folders or []),
+                "installed_extensions": sorted(p.name for p in (self.cfg.data_dir / "extensions").glob("*.py")) if (self.cfg.data_dir / "extensions").is_dir() else [],
                 "hf_token_set": bool(self.cfg.hf_token),
                 "trust_remote_code": bool(self.cfg.trust_remote_code),
                 "default_temperature": self.cfg.default_temperature,
@@ -104,6 +110,76 @@ class StudioSession:
             and self.cfg.web_search_enabled
             and self.cfg.tools_enabled
         )
+
+    def _computer_tools_allowed(self) -> bool:
+        return bool(self.cfg.tools_enabled and self.cfg.local_computer_enabled)
+
+    def _build_tool_registry(self, *, use_search: bool = False, use_computer: bool = False):
+        return get_default_registry(
+            web_search=bool(use_search and self._tools_allowed()),
+            web_fetch=bool(use_search and self._tools_allowed()),
+            computer_access=bool(use_computer and self._computer_tools_allowed()),
+            approved_folders=lambda: list(self.cfg.approved_folders or []),
+            request_approval=self.approvals.request,
+            extensions_dir=self.cfg.data_dir / "extensions",
+            extensions_enabled=bool(use_computer and self.cfg.tools_enabled and self.cfg.extensions_enabled),
+        )
+
+    def add_access_folder(self, folder: str) -> Dict[str, Any]:
+        from pathlib import Path
+        path = Path(folder).expanduser().resolve(strict=True)
+        if not path.is_dir():
+            return {"ok": False, "error": "Choose a folder, not a file.", **self.snapshot()}
+        folders = list(self.cfg.approved_folders or [])
+        value = str(path)
+        if value not in folders:
+            folders.append(value)
+        self.cfg.approved_folders = folders[:64]
+        self.cfg.save()
+        self.engine.cfg = self.cfg
+        self.models.cfg = self.cfg
+        self._emit("status", message=f"Approved local folder: {value}")
+        return {"ok": True, **self.snapshot()}
+
+    def remove_access_folder(self, folder: str) -> Dict[str, Any]:
+        self.cfg.approved_folders = [
+            p for p in (self.cfg.approved_folders or []) if p != str(folder)
+        ]
+        self.cfg.save()
+        self.engine.cfg = self.cfg
+        self.models.cfg = self.cfg
+        return {"ok": True, **self.snapshot()}
+
+    def resolve_tool_approval(self, request_id: str, approved: bool) -> Dict[str, Any]:
+        return {"ok": self.approvals.resolve(request_id, approved)}
+
+    def install_tool_extension(self, source_path: str) -> Dict[str, Any]:
+        try:
+            name = install_extension(source_path, self.cfg.data_dir / "extensions")
+            self._emit("status", message=(
+                f"Installed tool extension: {name}. It runs with your user permissions when enabled."
+            ))
+            return {"ok": True, "extension": name, **self.snapshot()}
+        except Exception as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
+
+    def remove_tool_extension(self, filename: str) -> Dict[str, Any]:
+        from pathlib import Path
+
+        name = str(filename or "")
+        if Path(name).name != name or not name.endswith(".py"):
+            return {"ok": False, "error": "Invalid extension name.", **self.snapshot()}
+        target = self.cfg.data_dir / "extensions" / name
+        try:
+            target.resolve(strict=True).relative_to((self.cfg.data_dir / "extensions").resolve(strict=True))
+            target.unlink()
+            self._emit("status", message=f"Removed tool extension: {name}")
+            return {"ok": True, **self.snapshot()}
+        except FileNotFoundError:
+            return {"ok": False, "error": "Extension not found.", **self.snapshot()}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc), **self.snapshot()}
 
     def _activity_payload(self) -> Dict[str, Any]:
         probe = getattr(self.engine, "_probe", None)
@@ -216,6 +292,9 @@ class StudioSession:
             "default_top_p",
             "tools_enabled",
             "web_search_enabled",
+            "local_computer_enabled",
+            "activity_visualization",
+            "extensions_enabled",
             "compression",
             "demo_mode",
             "airllm_enabled",
@@ -235,7 +314,7 @@ class StudioSession:
         self.cfg = update_config(**patch)
         self.engine.cfg = self.cfg
         self.models.cfg = self.cfg
-        self.tools = get_default_registry(web_search=self._tools_allowed())
+        self.tools = self._build_tool_registry()
         for note in notes:
             self._emit("error", message=note)
         self._emit("status", message="Settings saved")
@@ -556,6 +635,7 @@ class StudioSession:
         max_new_tokens: Optional[int] = None,
         top_p: Optional[float] = None,
         use_search: bool = False,
+        use_tools: bool = False,
     ) -> Dict[str, Any]:
         text = (text or "").strip()
         if not text or not self.active_chat_id:
@@ -639,7 +719,7 @@ class StudioSession:
                             self._emit("gen_done", text="", stopped=True)
                         else:
                             self._start_generation(
-                                text, temperature, tokens, top_p, search
+                                text, temperature, tokens, top_p, search, use_tools
                             )
                     elif ev.kind == "error":
                         with self._state_lock:
@@ -661,7 +741,7 @@ class StudioSession:
             self._emit("error", message="Load a model before chatting")
             return {"ok": False, "error": "no model"}
 
-        self._start_generation(text, temperature, tokens, top_p, search)
+        self._start_generation(text, temperature, tokens, top_p, search, use_tools)
         return {"ok": True}
 
     def _start_generation(
@@ -671,6 +751,7 @@ class StudioSession:
         max_new_tokens: Optional[int],
         top_p: Optional[float],
         use_search: bool,
+        use_tools: bool = False,
     ) -> None:
         with self._state_lock:
             if self._cancel_requested.is_set():
@@ -692,10 +773,12 @@ class StudioSession:
             max_new_tokens=int(max_new_tokens if max_new_tokens is not None else self.cfg.default_max_tokens),
             top_p=float(top_p if top_p is not None else self.cfg.default_top_p),
         )
+        self.tools = self._build_tool_registry(use_search=use_search, use_computer=use_tools)
         offer = should_offer_tools(
             user_text,
-            tools_enabled=self._tools_allowed(),
+            tools_enabled=bool(self.tools.names()),
             use_search=use_search,
+            use_computer=use_tools,
         )
 
         def work() -> None:

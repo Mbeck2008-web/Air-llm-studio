@@ -112,6 +112,17 @@
     return el;
   }
 
+  function ensureAssistantBody() {
+    const t = $("transcript");
+    if (t.querySelector(".empty")) t.innerHTML = "";
+    let el = state.lastAssistant;
+    if (!el || !el.isConnected) {
+      el = makeMsg("assistant", "");
+      t.appendChild(el);
+    }
+    return el.querySelector(".body");
+  }
+
   function upsertAssistant(text, streaming) {
     const t = $("transcript");
     if (t.querySelector(".empty")) t.innerHTML = "";
@@ -289,7 +300,25 @@
     $("set-comp").value = c.compression || "";
     $("set-tools").checked = !!c.tools_enabled;
     $("set-search").checked = !!c.web_search_enabled;
+    $("set-computer").checked = !!c.local_computer_enabled;
+    $("set-extensions").checked = !!c.extensions_enabled;
+    $("set-activity").checked = !!c.activity_visualization;
     $("set-demo").checked = !!c.demo_mode;
+    const extensions = c.installed_extensions || [];
+    const extensionBox = $("tool-installed-extensions");
+    if (extensionBox) {
+      extensionBox.innerHTML = extensions.length
+        ? "<strong>Installed extensions</strong>" + extensions.map((name) =>
+            '<div class="row"><span>' + esc(name) + '</span><button class="ghost" type="button" data-remove-extension="' + esc(name) + '">Remove</button></div>'
+          ).join("")
+        : "No Python extensions installed.";
+    }
+    const folders = c.approved_folders || [];
+    $("tool-access-folders").innerHTML = folders.length
+      ? "<strong>Approved folders</strong>" + folders.map((p) =>
+          '<div class="row"><span>' + esc(p) + '</span><button class="ghost" type="button" data-remove-folder="' + esc(p) + '">Remove</button></div>'
+        ).join("")
+      : "No folders approved yet. Choose a folder to let the model list and read its files.";
     $("set-remote-code").checked = !!c.trust_remote_code;
   }
 
@@ -445,7 +474,11 @@
       upsertAssistant(" ", true);
       setBusy(true);
     } else if (ev.kind === "engine" && ev.ev === "token") {
-      upsertAssistant(ev.message || (ev.data && ev.data.full_text) || "", true);
+      if (ev.data && ev.data.append) {
+        ensureAssistantBody().textContent += ev.message || "";
+      } else {
+        upsertAssistant((ev.data && ev.data.full_text) || ev.message || "", true);
+      }
       setBusy(true);
     } else if (ev.kind === "engine" && ev.ev === "activity") {
       if (ev.data) state.actQ.push(ev.data);
@@ -460,6 +493,10 @@
     } else if (ev.kind === "error") {
       $("status-line").textContent = ev.message || "Error";
       setBusy(false);
+    } else if (ev.kind === "tool_approval_request") {
+      const approved = confirm((ev.title || "Allow computer action?") + "\n\n" + (ev.details || "") +
+        "\n\nThis approval applies to this action only.");
+      api.call("resolve_tool_approval", ev.id, approved).catch(() => {});
     } else if (ev.kind === "prepare_done" || ev.kind === "download_deleted" || ev.kind === "download_paused" || ev.kind === "info_ready") {
       api.call("snapshot").then(applySnap);
     } else if (ev.kind === "hf_search") {
@@ -485,7 +522,7 @@
       const evs = await api.call("poll");
       (evs || []).forEach(handleEvent);
     } catch (_) { /* bridge not ready */ }
-    setTimeout(poll, state.streaming ? 8 : 80);
+    setTimeout(poll, state.streaming ? 24 : 100);
   }
 
   function pumpActivity() {
@@ -528,7 +565,8 @@
       parseFloat($("temp").value),
       parseInt($("max-tok").value, 10),
       0.9,
-      $("use-search").checked
+      $("use-search").checked,
+      $("use-tools").checked
     ).then((result) => {
       if (result && result.ok) {
         setBusy(true);
@@ -578,7 +616,8 @@
         parseFloat($("temp").value),
         parseInt($("max-tok").value, 10),
         0.9,
-        $("use-search").checked
+        $("use-search").checked,
+        $("use-tools").checked
       ).then((result) => {
         if (result && result.ok) {
           setBusy(true);
@@ -667,6 +706,35 @@
       }
       if (act === "add") api.call("add_repo", repo).then(applySnap);
     });
+    $("btn-add-folder").onclick = () => {
+      api.call("choose_access_folder").then((s) => {
+        if (s && s.ok) {
+          applySnap(s);
+          $("status-line").textContent = "Folder access approved";
+        } else if (s && s.error) {
+          $("status-line").textContent = s.error;
+        }
+      });
+    };
+    $("tool-access-folders").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-folder]");
+      if (!btn) return;
+      api.call("remove_access_folder", btn.dataset.removeFolder).then(applySnap);
+    });
+    $("tool-installed-extensions").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-remove-extension]");
+      if (!btn) return;
+      if (!confirm("Remove extension " + btn.dataset.removeExtension + "?")) return;
+      api.call("remove_tool_extension", btn.dataset.removeExtension).then(applySnap);
+    });
+    $("btn-install-extension").onclick = () => {
+      const warning = "Python extensions run with your macOS user permissions and are not sandboxed. Install only code you have reviewed. Continue to choose a .py file?";
+      if (!confirm(warning)) return;
+      api.call("install_tool_extension").then((s) => {
+        applySnap(s);
+        $("status-line").textContent = (s && s.ok) ? "Tool extension installed" : ((s && s.error) || "Extension not installed");
+      });
+    };
     $("set-form").onsubmit = (e) => {
       e.preventDefault();
       const data = {
@@ -676,6 +744,9 @@
         compression: $("set-comp").value,
         tools_enabled: $("set-tools").checked,
         web_search_enabled: $("set-search").checked,
+        local_computer_enabled: $("set-computer").checked,
+        extensions_enabled: $("set-extensions").checked,
+        activity_visualization: $("set-activity").checked,
         demo_mode: $("set-demo").checked,
         trust_remote_code: $("set-remote-code").checked,
       };
