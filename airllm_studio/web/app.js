@@ -44,6 +44,14 @@
         $("sys-prompt").value = snap.config.system_prompt || "";
       }
     }
+    if ($("hint")) {
+      const context = snap.selected_model && snap.selected_model.context_length;
+      const contextNote = context
+        ? ` Model context: ${Number(context).toLocaleString()} tokens.`
+        : "";
+      $("hint").textContent =
+        "Search stays off unless you tick it. Greetings never hit the web." + contextNote;
+    }
     $("airllm-toggle").checked = !!(snap.config && snap.config.airllm_enabled);
     if ($("air-onoff")) {
       $("air-onoff").textContent = $("airllm-toggle").checked ? "On" : "Off";
