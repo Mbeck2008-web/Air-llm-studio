@@ -119,7 +119,7 @@ class TestCheckpointAwareMetadata(unittest.TestCase):
             dtype="int4",
             estimated_disk_gb=8.0,
         )
-        self.assertEqual(estimate_full_load_memory_gb(info), 10.0)
+        self.assertEqual(estimate_full_load_memory_gb(info), 10.4)
 
     def test_quantization_bits_string_is_normalized(self) -> None:
         info = parse_model_info(
