@@ -119,6 +119,7 @@ class ModelManager:
         # repo_id -> Event set when user requests pause
         self._pause_flags: Dict[str, threading.Event] = {}
         self._active_threads: Dict[str, threading.Thread] = {}
+        self._deleting_repos: set[str] = set()
 
     def _load(self) -> None:
         path = self.cfg.models_path
@@ -372,29 +373,39 @@ class ModelManager:
     ) -> Dict[str, Any]:
         """Stop a job before removing its cache and shards."""
         repo_id = validate_repo_id(repo_id)
-        self.pause_download(repo_id)
         with self._lock:
-            active = self._active_threads.get(repo_id)
-        # Cache deletion must not race a download or layer-split write. The
-        # session calls this method on a background thread, so joining here
-        # does not block the UI event loop.
-        if active is not None and active is not threading.current_thread():
-            active.join()
-        self.jobs.remove(repo_id)
-        with self._lock:
-            e = self._entries.get(repo_id)
-            if e:
-                e.status = "listed"
-                e.local_path = None
-                e.shards_path = None
-                e.error = None
-                e.updated_at = _now_iso()
-                self._save()
-        summary: Dict[str, Any] = {"repo_id": repo_id, "freed_gb": 0.0}
-        if delete_cache:
-            summary = delete_model_cache(repo_id, shards_dir=self.cfg.shards_dir)
-        self._pause_flags.pop(repo_id, None)
-        return summary
+            if repo_id in self._deleting_repos:
+                raise RuntimeError(f"Deletion is already in progress for {repo_id}")
+            self._deleting_repos.add(repo_id)
+
+        try:
+            self.pause_download(repo_id)
+            with self._lock:
+                active = self._active_threads.get(repo_id)
+            # Cache deletion must not race a download or layer-split write. The
+            # session calls this method on a background thread, so joining here
+            # does not block the UI event loop.
+            if active is not None and active is not threading.current_thread():
+                active.join()
+            self.jobs.remove(repo_id)
+            with self._lock:
+                e = self._entries.get(repo_id)
+                if e:
+                    e.status = "listed"
+                    e.local_path = None
+                    e.shards_path = None
+                    e.error = None
+                    e.updated_at = _now_iso()
+                    self._save()
+            summary: Dict[str, Any] = {"repo_id": repo_id, "freed_gb": 0.0}
+            if delete_cache:
+                summary = delete_model_cache(repo_id, shards_dir=self.cfg.shards_dir)
+            with self._lock:
+                self._pause_flags.pop(repo_id, None)
+            return summary
+        finally:
+            with self._lock:
+                self._deleting_repos.discard(repo_id)
 
     def download_and_prepare_async(
         self,
@@ -463,6 +474,8 @@ class ModelManager:
         # Register the pause flag, job and worker atomically. This prevents
         # two simultaneous requests from replacing each other's Event.
         with self._lock:
+            if repo_id in self._deleting_repos:
+                raise RuntimeError(f"Cannot prepare {repo_id} while its data is being deleted")
             active = self._active_threads.get(repo_id)
             if active is not None:
                 return active
