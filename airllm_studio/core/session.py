@@ -162,6 +162,7 @@ class StudioSession:
             "experts_per_token": info.experts_per_token,
             "params": info.total_params,
             "hidden_size": info.hidden_size,
+            "context_length": info.context_length,
             "architecture": info.architecture,
             "airllm_gb": info.estimated_airllm_memory_gb,
             "disk_gb": info.estimated_disk_gb,
