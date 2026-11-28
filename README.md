@@ -63,6 +63,9 @@ Data: `~/Library/Application Support/AirLLMStudio/`
 - Dense models use AirLLM’s MLX path. MoE models use per-expert streaming (safetensors).
 - First prepare is slow and disk-heavy. Chat after that streams only the active layer / routed experts.
 - Set a Hugging Face token in Settings for gated models.
+- Custom Hugging Face model code is **not trusted by default**. Only enable
+  **Trust remote model code** in Settings for a repository you have reviewed;
+  custom model code can execute on your Mac during model loading.
 
 ## Free / Pro
 
