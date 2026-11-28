@@ -279,9 +279,13 @@ def parse_model_info(
         quant_config.get("wbits"),
         config.get("bits"),
     )
-    if quant_config.get("load_in_4bit") or quant_bits == 4:
+    try:
+        quant_bits_value = int(quant_bits) if quant_bits is not None else None
+    except (TypeError, ValueError, OverflowError):
+        quant_bits_value = None
+    if quant_config.get("load_in_4bit") or quant_bits_value == 4:
         info.dtype = "int4"
-    elif quant_config.get("load_in_8bit") or quant_bits == 8:
+    elif quant_config.get("load_in_8bit") or quant_bits_value == 8:
         info.dtype = "int8"
     else:
         info.dtype = str(
