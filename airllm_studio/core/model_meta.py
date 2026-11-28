@@ -17,6 +17,7 @@ class ModelInfo:
     hidden_size: Optional[int] = None
     intermediate_size: Optional[int] = None
     num_attention_heads: Optional[int] = None
+    num_key_value_heads: Optional[int] = None
     vocab_size: Optional[int] = None
     context_length: Optional[int] = None
     architecture: str = "unknown"
@@ -199,6 +200,12 @@ def parse_model_info(
         config.get("num_attention_heads"),
         config.get("n_head"),
     )
+    info.num_key_value_heads = _first(
+        config.get("num_key_value_heads"),
+        config.get("num_kv_heads"),
+        config.get("n_head_kv"),
+        info.num_attention_heads,
+    )
     info.vocab_size = config.get("vocab_size")
     context_value = _first(
         config.get("max_position_embeddings"),
@@ -369,6 +376,45 @@ def available_memory_gb() -> float:
         return system_memory_gb() * 0.4
 
 
+def estimate_kv_cache_gb(
+    info: ModelInfo,
+    *,
+    context_tokens: Optional[int] = None,
+    bytes_per_element: float = 2.0,
+) -> float:
+    """Estimate one-sequence KV cache size; cache precision is usually FP16/BF16."""
+    if not (
+        info.num_layers
+        and info.hidden_size
+        and info.num_attention_heads
+        and info.num_key_value_heads
+    ):
+        return 0.0
+
+    context = context_tokens or info.context_length
+    if not context or context <= 0:
+        return 0.0
+
+    layers = int(info.num_layers)
+    hidden = int(info.hidden_size)
+    heads = max(1, int(info.num_attention_heads))
+    kv_heads = max(1, min(int(info.num_key_value_heads), heads))
+    if hidden % heads:
+        return 0.0
+    head_dim = hidden // heads
+
+    # Keys + values for each layer, KV head, context position and head element.
+    total_bytes = (
+        2
+        * layers
+        * kv_heads
+        * head_dim
+        * int(context)
+        * float(bytes_per_element)
+    )
+    return total_bytes / (1024 ** 3)
+
+
 def estimate_full_load_memory_gb(
     info: ModelInfo, bytes_per_param: Optional[float] = None
 ) -> float:
@@ -395,9 +441,10 @@ def estimate_full_load_memory_gb(
     # total bytes = params_b * 1e9 * bytes_per_param → GB = params_b * bytes_per_param
     # yes: 7e9 * 2 / 1e9 = 14 GB for 7B fp16
 
-    # Activations + KV cache + framework overhead (conservative)
+    # Runtime/activation headroom plus an explicit one-sequence KV estimate.
     overhead_gb = max(2.0, min(params_b * 0.15, 12.0))
-    return round(weights_gb + overhead_gb, 1)
+    kv_gb = estimate_kv_cache_gb(info)
+    return round(weights_gb + overhead_gb + kv_gb, 1)
 
 
 def can_load_without_airllm(
@@ -482,8 +529,12 @@ def estimate_airllm_memory_gb(
         embed_gb = 0.0
         if info.vocab_size and info.hidden_size:
             embed_gb = (info.vocab_size * info.hidden_size * bytes_per_param) / (1024 ** 3)
-        overhead = 0.8  # runtime / activations / KV baseline
-        return round(max(layer_gb + min(embed_gb, 2.0) + overhead, 1.0), 2)
+        overhead = 0.8  # runtime / activation baseline
+        kv_gb = estimate_kv_cache_gb(info)
+        return round(
+            max(layer_gb + min(embed_gb, 2.0) + overhead + kv_gb, 1.0),
+            2,
+        )
 
     # Fallback from total size tables (AirLLM README ballparks)
     p = info.total_params or 7.0
