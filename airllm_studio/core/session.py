@@ -488,6 +488,8 @@ class StudioSession:
                          "data": {"status": "unloaded", "loaded_repo": None}}
                     )
                 summary = self.models.delete_download(repo_id, delete_cache=True)
+                if self.selected_repo == repo_id:
+                    self.selected_repo = None
                 self.events.put({"kind": "download_deleted", "summary": summary})
             except Exception as exc:
                 self.events.put({"kind": "error", "message": str(exc)})
