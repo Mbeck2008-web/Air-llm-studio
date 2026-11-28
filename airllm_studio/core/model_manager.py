@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import shutil
 import threading
 import traceback
@@ -19,10 +20,25 @@ from .download_jobs import (
     delete_model_cache,
 )
 from .model_meta import ModelInfo, disk_space_warning, parse_model_info
+from .persistence import atomic_write_json
 
 # message, fraction 0-1 (-1 indeterminate), optional meta dict
 ProgressCb = Callable[[str, float, Optional[dict]], None]
 StatusCb = Callable[[str], None]
+
+
+_REPO_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?$")
+
+
+def validate_repo_id(repo_id: str) -> str:
+    """Validate a Hugging Face repo id before using it in paths or network calls."""
+    value = (repo_id or "").strip()
+    if not value or not _REPO_ID_RE.fullmatch(value):
+        raise ValueError(
+            "Invalid model repository id. Use a Hugging Face name such as "
+            "'organization/model-name'."
+        )
+    return value
 
 
 class DownloadPaused(Exception):
@@ -104,6 +120,7 @@ class ModelManager:
         # repo_id -> Event set when user requests pause
         self._pause_flags: Dict[str, threading.Event] = {}
         self._active_threads: Dict[str, threading.Thread] = {}
+        self._deleting_repos: set[str] = set()
 
     def _load(self) -> None:
         path = self.cfg.models_path
@@ -124,8 +141,7 @@ class ModelManager:
                 "models": [e.to_dict() for e in self._entries.values()],
                 "updated_at": _now_iso(),
             }
-            with open(self.cfg.models_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, indent=2)
+            atomic_write_json(self.cfg.models_path, payload)
 
     def _seed_examples_if_empty(self) -> None:
         """Seed featured catalog into the local library (listed, not downloaded)."""
@@ -242,6 +258,7 @@ class ModelManager:
         self, repo_id: str, progress: Optional[ProgressCb] = None
     ) -> ModelInfo:
         """Fetch config.json from Hugging Face without downloading full weights."""
+        repo_id = validate_repo_id(repo_id)
         if progress:
             progress(f"Fetching config for {repo_id}…", 0.1)
         try:
@@ -313,18 +330,16 @@ class ModelManager:
 
     def pause_download(self, repo_id: str) -> None:
         """Request pause; worker checks flag and stops, cache is kept for resume."""
-        flag = self._pause_flags.get(repo_id)
-        if flag is None:
-            flag = threading.Event()
-            self._pause_flags[repo_id] = flag
-        flag.set()
-        self.jobs.update(repo_id, status="paused")
+        repo_id = validate_repo_id(repo_id)
         with self._lock:
-            e = self._entries.get(repo_id)
-            if e and e.status in ("downloading", "preparing"):
-                e.status = "paused"
-                e.updated_at = _now_iso()
-                self._save()
+            flag = self._pause_flags.get(repo_id)
+            if flag is None:
+                flag = threading.Event()
+                self._pause_flags[repo_id] = flag
+        # The worker owns the transition to "paused". Advertising that state
+        # before it exits lets the UI offer Resume while the old worker still
+        # owns this repo's cache and shard directory.
+        flag.set()
 
     def resume_download_async(
         self,
@@ -335,6 +350,7 @@ class ModelManager:
         on_paused: Optional[Callable[[str], None]] = None,
     ) -> Optional[threading.Thread]:
         """Resume a paused/incomplete job (HF cache is reused)."""
+        repo_id = validate_repo_id(repo_id)
         job = self.jobs.get(repo_id)
         if not job:
             return None
@@ -355,23 +371,41 @@ class ModelManager:
         *,
         delete_cache: bool = True,
     ) -> Dict[str, Any]:
-        """Stop job if running, remove job record, optionally wipe HF cache + shards."""
-        self.pause_download(repo_id)
-        self.jobs.remove(repo_id)
+        """Stop a job before removing its cache and shards."""
+        repo_id = validate_repo_id(repo_id)
         with self._lock:
-            e = self._entries.get(repo_id)
-            if e:
-                e.status = "listed"
-                e.local_path = None
-                e.shards_path = None
-                e.error = None
-                e.updated_at = _now_iso()
-                self._save()
-        summary: Dict[str, Any] = {"repo_id": repo_id, "freed_gb": 0.0}
-        if delete_cache:
-            summary = delete_model_cache(repo_id, shards_dir=self.cfg.shards_dir)
-        self._pause_flags.pop(repo_id, None)
-        return summary
+            if repo_id in self._deleting_repos:
+                raise RuntimeError(f"Deletion is already in progress for {repo_id}")
+            self._deleting_repos.add(repo_id)
+
+        try:
+            self.pause_download(repo_id)
+            with self._lock:
+                active = self._active_threads.get(repo_id)
+            # Cache deletion must not race a download or layer-split write. The
+            # session calls this method on a background thread, so joining here
+            # does not block the UI event loop.
+            if active is not None and active is not threading.current_thread():
+                active.join()
+            self.jobs.remove(repo_id)
+            with self._lock:
+                e = self._entries.get(repo_id)
+                if e:
+                    e.status = "listed"
+                    e.local_path = None
+                    e.shards_path = None
+                    e.error = None
+                    e.updated_at = _now_iso()
+                    self._save()
+            summary: Dict[str, Any] = {"repo_id": repo_id, "freed_gb": 0.0}
+            if delete_cache:
+                summary = delete_model_cache(repo_id, shards_dir=self.cfg.shards_dir)
+            with self._lock:
+                self._pause_flags.pop(repo_id, None)
+            return summary
+        finally:
+            with self._lock:
+                self._deleting_repos.discard(repo_id)
 
     def download_and_prepare_async(
         self,
@@ -384,20 +418,11 @@ class ModelManager:
         variant_label: str = "",
         base_repo_id: Optional[str] = None,
     ) -> threading.Thread:
-        # Clear any previous pause so resume works
+        repo_id = validate_repo_id(repo_id)
         flag = threading.Event()
-        self._pause_flags[repo_id] = flag
-
-        job = self.jobs.get(repo_id) or DownloadJob(repo_id=repo_id)
-        job.repo_id = repo_id
-        job.status = "downloading"
-        job.compression = compression
-        job.variant_label = variant_label
-        job.base_repo_id = base_repo_id
-        job.error = None
-        self.jobs.upsert(job)
 
         def work() -> None:
+            paused = False
             try:
                 entry = self.download_and_prepare(
                     repo_id,
@@ -417,14 +442,7 @@ class ModelManager:
                     e.updated_at = _now_iso()
                     self._entries[repo_id] = e
                     self._save()
-                if on_paused:
-                    on_paused(repo_id)
-                elif on_progress:
-                    _emit(
-                        on_progress,
-                        f"Paused — resume anytime (cache kept for {repo_id})",
-                        -1,
-                    )
+                paused = True
             except Exception as exc:
                 tb = traceback.format_exc()
                 self.jobs.update(repo_id, status="error", error=str(exc))
@@ -438,12 +456,51 @@ class ModelManager:
                 if on_error:
                     on_error(f"{exc}\n{tb}")
             finally:
-                self._active_threads.pop(repo_id, None)
+                with self._lock:
+                    if self._active_threads.get(repo_id) is threading.current_thread():
+                        self._active_threads.pop(repo_id, None)
+            # Publish paused only after the old worker has relinquished the
+            # per-repository worker slot, so immediate Resume is safe.
+            if paused:
+                if on_paused:
+                    on_paused(repo_id)
+                elif on_progress:
+                    _emit(
+                        on_progress,
+                        f"Paused — resume anytime (cache kept for {repo_id})",
+                        -1,
+                    )
 
-        t = threading.Thread(target=work, daemon=True, name=f"prepare-{repo_id}")
-        self._active_threads[repo_id] = t
-        t.start()
-        return t
+        # Register the pause flag, job and worker atomically. This prevents
+        # two simultaneous requests from replacing each other's Event.
+        with self._lock:
+            if repo_id in self._deleting_repos:
+                raise RuntimeError(f"Cannot prepare {repo_id} while its data is being deleted")
+            active = self._active_threads.get(repo_id)
+            if active is not None:
+                return active
+
+            self._pause_flags[repo_id] = flag
+            job = self.jobs.get(repo_id) or DownloadJob(repo_id=repo_id)
+            job.repo_id = repo_id
+            job.status = "downloading"
+            job.compression = compression
+            job.variant_label = variant_label
+            job.base_repo_id = base_repo_id
+            job.error = None
+            self.jobs.upsert(job)
+
+            worker = threading.Thread(
+                target=work, daemon=True, name=f"prepare-{repo_id}"
+            )
+            self._active_threads[repo_id] = worker
+            try:
+                worker.start()
+            except Exception:
+                self._active_threads.pop(repo_id, None)
+                self._pause_flags.pop(repo_id, None)
+                raise
+            return worker
 
     def download_and_prepare(
         self,
@@ -454,6 +511,7 @@ class ModelManager:
         pause_event: Optional[threading.Event] = None,
     ) -> LibraryEntry:
         """Download model and run AirLLM layer split (or demo simulate). Resumable via HF cache."""
+        repo_id = validate_repo_id(repo_id)
         import time
 
         t0 = time.time()
@@ -512,6 +570,35 @@ class ModelManager:
         hub_gb = self._hf_repo_size_gb(repo_id)
         if hub_gb and hub_gb > 0:
             download_gb = hub_gb
+
+        # Re-check using the repository's actual aggregate file size where
+        # available. The earlier catalog/config estimate is only advisory and
+        # can be badly wrong for quantized checkpoints or sparse MoE models.
+        free_gb = free_disk_gb(self.cfg.data_dir)
+        required_gb = download_gb * 2.2
+        if free_gb < required_gb:
+            message = (
+                f"Not enough disk space for {repo_id}: about {free_gb:.1f} GB "
+                f"free, but preparation may need about {required_gb:.1f} GB "
+                f"for the downloaded weights and AirLLM shards. Nothing was "
+                f"downloaded. Free space or choose a smaller checkpoint."
+            )
+            prog(message, 0.02, total_gb=download_gb)
+            raise RuntimeError(message)
+        if free_gb < required_gb * 1.3:
+            prog(
+                f"Low disk headroom: about {free_gb:.1f} GB free; "
+                f"preparation may need about {required_gb:.1f} GB.",
+                0.02,
+                total_gb=download_gb,
+            )
+        else:
+            prog(
+                f"Disk preflight passed: about {free_gb:.1f} GB free; "
+                f"estimated preparation need is {required_gb:.1f} GB.",
+                0.02,
+                total_gb=download_gb,
+            )
 
         final_gb = download_gb
         if use_compression == "4bit":
@@ -590,6 +677,8 @@ class ModelManager:
             "pretrained_model_name_or_path": repo_id,
             "layer_shards_saving_path": str(shards_path),
         }
+        if self.cfg.trust_remote_code:
+            kwargs["trust_remote_code"] = True
         if self.cfg.hf_token:
             kwargs["hf_token"] = self.cfg.hf_token
         if use_compression:
@@ -603,7 +692,7 @@ class ModelManager:
             from transformers import AutoConfig
 
             cfg = AutoConfig.from_pretrained(
-                repo_id, trust_remote_code=True, token=self.cfg.hf_token or None
+                repo_id, trust_remote_code=bool(self.cfg.trust_remote_code), token=self.cfg.hf_token or None
             )
             if is_moe_config(cfg):
                 from airllm_studio.core.airllm_moe import (

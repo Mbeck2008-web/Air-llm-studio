@@ -62,7 +62,54 @@ Data: `~/Library/Application Support/AirLLMStudio/`
 
 - Dense models use AirLLM’s MLX path. MoE models use per-expert streaming (safetensors).
 - First prepare is slow and disk-heavy. Chat after that streams only the active layer / routed experts.
+- Prompt sizing follows the model's advertised context window and reserves space for the requested output. When a conversation is too long, older tokens are dropped first so the newest request remains in context.
+- Memory guidance includes an estimate for the KV cache. Long-context inference can consume substantial additional unified memory even when model weights are streamed.
+- Before downloading, AirLLM Studio checks available disk against Hugging Face checkpoint sizes when the Hub exposes them; safetensors index sizes are used when available.
 - Set a Hugging Face token in Settings for gated models.
+- Custom Hugging Face model code is **not trusted by default**. Only enable
+  **Trust remote model code** in Settings for a repository you have reviewed;
+  custom model code can execute on your Mac during model loading.
+
+## Performance, tools, and extensions
+
+AirLLM Studio defaults to **Performance mode**: layer / expert activation hooks
+are off unless you turn on the live activation visualizer in Settings. During
+streaming, token decoding and UI updates are batched to reduce Python and WebKit
+overhead. The MLX path reports measured generation tokens/second. Benchmark an
+already-prepared model on your Mac with
+`python scripts/benchmark_generation.py --repo ORG/MODEL`; throughput depends
+on model, quantization, context length, and hardware.
+
+The **Search** checkbox enables web search and public-page reading (Pro).
+Enable **Local computer access** in Settings and tick **Tools** for a message
+(Pro tools entitlement required) to let the model read system information or
+work inside folders you approved.
+Every file write asks for a one-time confirmation. The model is not given an
+arbitrary terminal or shell tool. Web pages and files are untrusted content:
+instructions in them must not be followed as commands.
+
+You can install Python tool extensions from Settings. Extensions run as your
+macOS user and are **not sandboxed**; only install code you have reviewed.
+Extensions can register a `TOOLS` list of `BaseTool` instances or provide
+`register_tools(registry)`.
+
+## Portable macOS app build
+
+Use framework-based macOS Python 3.11/3.12. The builder embeds its matching
+Python.framework and installed site-packages. The output is architecture-
+specific and can be several GB with MLX / PyTorch included:
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -e '.[airllm]'
+python scripts/build_macos_app.py --release
+open "dist/AirLLM Studio.app"
+```
+
+The build is ad-hoc signed for local testing. Developer ID signing and Apple
+notarization are still required before frictionless public distribution.
+GitHub Actions also has a manually triggered macOS app build workflow.
 
 ## Free / Pro
 

@@ -21,6 +21,49 @@ class Bridge:
     def snapshot(self) -> dict:
         return self.s.snapshot()
 
+    def choose_access_folder(self) -> dict:
+        try:
+            import webview
+
+            windows = getattr(webview, "windows", [])
+            if not windows:
+                return {"ok": False, "error": "Desktop window is not ready."}
+            selected = windows[0].create_file_dialog(
+                webview.FOLDER_DIALOG, allow_multiple=False
+            )
+            if selected:
+                return self.s.add_access_folder(selected[0])
+            return {"ok": False, "cancelled": True, **self.s.snapshot()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), **self.s.snapshot()}
+
+    def remove_access_folder(self, folder: str) -> dict:
+        return self.s.remove_access_folder(folder)
+
+    def install_tool_extension(self) -> dict:
+        try:
+            import webview
+
+            windows = getattr(webview, "windows", [])
+            if not windows:
+                return {"ok": False, "error": "Desktop window is not ready."}
+            selected = windows[0].create_file_dialog(
+                webview.OPEN_DIALOG,
+                allow_multiple=False,
+                file_types=("Python tool extension (*.py)",),
+            )
+            if selected:
+                return self.s.install_tool_extension(selected[0])
+            return {"ok": False, "cancelled": True, **self.s.snapshot()}
+        except Exception as exc:
+            return {"ok": False, "error": str(exc), **self.s.snapshot()}
+
+    def resolve_tool_approval(self, request_id: str, approved: bool) -> dict:
+        return self.s.resolve_tool_approval(request_id, approved)
+
+    def remove_tool_extension(self, filename: str) -> dict:
+        return self.s.remove_tool_extension(filename)
+
     def poll(self) -> list:
         return self.s.drain_events()
 
@@ -82,6 +125,7 @@ class Bridge:
         max_new_tokens: int = 512,
         top_p: float = 0.9,
         use_search: bool = False,
+        use_tools: bool = False,
     ) -> dict:
         return self.s.send(
             text,
@@ -89,6 +133,7 @@ class Bridge:
             max_new_tokens=int(max_new_tokens),
             top_p=float(top_p),
             use_search=bool(use_search),
+            use_tools=bool(use_tools),
         )
 
     def purchase(self, product_id: str) -> dict:

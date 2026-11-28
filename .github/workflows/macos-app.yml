@@ -1,0 +1,47 @@
+name: Build macOS app
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-app:
+    runs-on: macos-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+      - name: Install framework-based Python
+        shell: bash
+        run: |
+          brew install python@3.12
+          PYTHON_BIN="$(brew --prefix python@3.12)/bin/python3.12"
+          "$PYTHON_BIN" -m venv .venv
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+      - name: Install app dependencies
+        shell: bash
+        run: |
+          if [[ "$(uname -m)" == "arm64" ]]; then
+            .venv/bin/python -m pip install -e ".[airllm]"
+          else
+            echo "Intel runner detected; building desktop shell without the Apple-Silicon MLX stack."
+            .venv/bin/python -m pip install -e .
+          fi
+      - name: Build app bundle
+        run: |
+          .venv/bin/python scripts/build_macos_app.py --release
+          uname -m > dist/build-architecture.txt
+          .venv/bin/python --version > dist/build-python.txt
+      - name: Smoke test embedded app launcher
+        run: |
+          "dist/AirLLM Studio.app/Contents/MacOS/AirLLMStudio" --smoke
+      - name: Archive app
+        run: ditto -c -k --sequesterRsrc --keepParent "dist/AirLLM Studio.app" "dist/AirLLM-Studio-macOS.zip"
+      - name: Upload app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: AirLLM-Studio-macOS
+          path: dist/AirLLM-Studio-macOS.zip
+          if-no-files-found: error
+          compression-level: 0

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .config import get_config
+from .persistence import atomic_write_json
 
 
 def _now_iso() -> str:
@@ -88,6 +90,7 @@ class ChatStore:
         self.chats_dir.mkdir(parents=True, exist_ok=True)
         self._index_path = self.chats_dir / "index.json"
         self._cache: Dict[str, Chat] = {}
+        self._lock = threading.RLock()
         self._load_index()
 
     def _load_index(self) -> None:
@@ -105,29 +108,31 @@ class ChatStore:
             self._cache = {}
 
     def _save_index(self) -> None:
-        ordered = sorted(
-            self._cache.values(),
-            key=lambda c: c.updated_at,
-            reverse=True,
-        )
-        with open(self._index_path, "w", encoding="utf-8") as f:
-            json.dump([c.id for c in ordered], f, indent=2)
+        with self._lock:
+            ordered = sorted(
+                self._cache.values(),
+                key=lambda c: c.updated_at,
+                reverse=True,
+            )
+            atomic_write_json(self._index_path, [c.id for c in ordered])
 
     def _save_chat(self, chat: Chat) -> None:
-        path = self.chats_dir / f"{chat.id}.json"
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(chat.to_dict(), f, indent=2)
-        self._save_index()
+        with self._lock:
+            path = self.chats_dir / f"{chat.id}.json"
+            atomic_write_json(path, chat.to_dict())
+            self._save_index()
 
     def list_chats(self) -> List[Chat]:
-        return sorted(
-            self._cache.values(),
-            key=lambda c: c.updated_at,
-            reverse=True,
-        )
+        with self._lock:
+            return sorted(
+                self._cache.values(),
+                key=lambda c: c.updated_at,
+                reverse=True,
+            )
 
     def get(self, chat_id: str) -> Optional[Chat]:
-        return self._cache.get(chat_id)
+        with self._lock:
+            return self._cache.get(chat_id)
 
     def create(self, title: str = "New Chat") -> Chat:
         now = _now_iso()
@@ -138,39 +143,48 @@ class ChatStore:
             updated_at=now,
             messages=[],
         )
-        self._cache[chat.id] = chat
-        self._save_chat(chat)
+        with self._lock:
+            self._cache[chat.id] = chat
+            self._save_chat(chat)
         return chat
 
     def delete(self, chat_id: str) -> None:
-        self._cache.pop(chat_id, None)
-        path = self.chats_dir / f"{chat_id}.json"
-        if path.exists():
-            path.unlink()
-        self._save_index()
+        with self._lock:
+            self._cache.pop(chat_id, None)
+            path = self.chats_dir / f"{chat_id}.json"
+            if path.exists():
+                path.unlink()
+            self._save_index()
 
     def add_message(self, chat_id: str, message: Message) -> Chat:
-        chat = self._cache[chat_id]
-        chat.messages.append(message)
-        chat.auto_title()
-        chat.touch()
-        self._save_chat(chat)
-        return chat
+        with self._lock:
+            chat = self._cache[chat_id]
+            chat.messages.append(message)
+            chat.auto_title()
+            chat.touch()
+            self._save_chat(chat)
+            return chat
 
-    def update_last_assistant(self, chat_id: str, content: str) -> Chat:
-        chat = self._cache[chat_id]
-        for m in reversed(chat.messages):
-            if m.role == "assistant":
-                m.content = content
-                break
-        else:
-            chat.messages.append(Message(role="assistant", content=content))
-        chat.touch()
-        self._save_chat(chat)
-        return chat
+    def update_last_assistant(self, chat_id: str, content: str) -> Optional[Chat]:
+        with self._lock:
+            # The user may delete a conversation while it is generating.
+            # In that case, finish generation without resurrecting the chat.
+            chat = self._cache.get(chat_id)
+            if chat is None:
+                return None
+            for m in reversed(chat.messages):
+                if m.role == "assistant":
+                    m.content = content
+                    break
+            else:
+                chat.messages.append(Message(role="assistant", content=content))
+            chat.touch()
+            self._save_chat(chat)
+            return chat
 
     def ensure_default(self) -> Chat:
-        chats = self.list_chats()
-        if chats:
-            return chats[0]
-        return self.create()
+        with self._lock:
+            chats = self.list_chats()
+            if chats:
+                return chats[0]
+            return self.create()

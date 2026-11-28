@@ -18,9 +18,11 @@ from airllm_studio.billing import (
 )
 from airllm_studio.core.chat_store import ChatStore, Message
 from airllm_studio.core.config import AppConfig, get_config, update_config
+from airllm_studio.core.approvals import ApprovalBroker
+from airllm_studio.tools.extensions import install_extension
 from airllm_studio.core.engine import EngineEvent, GenerationConfig, InferenceEngine
 from airllm_studio.core.engine import extract_tool_calls
-from airllm_studio.core.model_manager import ModelManager
+from airllm_studio.core.model_manager import ModelManager, validate_repo_id
 from airllm_studio.core.model_meta import ModelInfo, can_load_without_airllm
 from airllm_studio.core.tools_policy import (
     CONSERVATIVE_TOOL_PROMPT,
@@ -38,13 +40,14 @@ class StudioSession:
         self.engine = InferenceEngine()
         self.engine.cfg = self.cfg
         self.iap = make_store(self.cfg.data_dir)
-        self.tools = get_default_registry(
-            web_search=self._tools_allowed()
-        )
         self.events: queue.Queue = queue.Queue()
+        self.approvals = ApprovalBroker(self._emit)
+        self.tools = self._build_tool_registry()
         self.selected_repo: Optional[str] = None
         self.active_chat_id: Optional[str] = None
         self.busy = False
+        self._state_lock = threading.RLock()
+        self._cancel_requested = threading.Event()
         self._catalog_seeded = False
 
         chat = self.store.ensure_default()
@@ -63,7 +66,13 @@ class StudioSession:
                 "demo_mode": bool(self.cfg.demo_mode),
                 "tools_enabled": bool(self.cfg.tools_enabled),
                 "web_search_enabled": bool(self.cfg.web_search_enabled),
+                "local_computer_enabled": bool(self.cfg.local_computer_enabled),
+                "activity_visualization": bool(self.cfg.activity_visualization),
+                "extensions_enabled": bool(self.cfg.extensions_enabled),
+                "approved_folders": list(self.cfg.approved_folders or []),
+                "installed_extensions": sorted(p.name for p in (self.cfg.data_dir / "extensions").glob("*.py")) if (self.cfg.data_dir / "extensions").is_dir() else [],
                 "hf_token_set": bool(self.cfg.hf_token),
+                "trust_remote_code": bool(self.cfg.trust_remote_code),
                 "default_temperature": self.cfg.default_temperature,
                 "default_max_tokens": self.cfg.default_max_tokens,
                 "default_top_p": self.cfg.default_top_p,
@@ -101,6 +110,76 @@ class StudioSession:
             and self.cfg.web_search_enabled
             and self.cfg.tools_enabled
         )
+
+    def _computer_tools_allowed(self) -> bool:
+        return bool(self.can_use("tools") and self.cfg.tools_enabled and self.cfg.local_computer_enabled)
+
+    def _build_tool_registry(self, *, use_search: bool = False, use_computer: bool = False):
+        return get_default_registry(
+            web_search=bool(use_search and self._tools_allowed()),
+            web_fetch=bool(use_search and self._tools_allowed()),
+            computer_access=bool(use_computer and self._computer_tools_allowed()),
+            approved_folders=lambda: list(self.cfg.approved_folders or []),
+            request_approval=self.approvals.request,
+            extensions_dir=self.cfg.data_dir / "extensions",
+            extensions_enabled=bool(use_computer and self.can_use("tools") and self.cfg.tools_enabled and self.cfg.extensions_enabled),
+        )
+
+    def add_access_folder(self, folder: str) -> Dict[str, Any]:
+        from pathlib import Path
+        path = Path(folder).expanduser().resolve(strict=True)
+        if not path.is_dir():
+            return {"ok": False, "error": "Choose a folder, not a file.", **self.snapshot()}
+        folders = list(self.cfg.approved_folders or [])
+        value = str(path)
+        if value not in folders:
+            folders.append(value)
+        self.cfg.approved_folders = folders[:64]
+        self.cfg.save()
+        self.engine.cfg = self.cfg
+        self.models.cfg = self.cfg
+        self._emit("status", message=f"Approved local folder: {value}")
+        return {"ok": True, **self.snapshot()}
+
+    def remove_access_folder(self, folder: str) -> Dict[str, Any]:
+        self.cfg.approved_folders = [
+            p for p in (self.cfg.approved_folders or []) if p != str(folder)
+        ]
+        self.cfg.save()
+        self.engine.cfg = self.cfg
+        self.models.cfg = self.cfg
+        return {"ok": True, **self.snapshot()}
+
+    def resolve_tool_approval(self, request_id: str, approved: bool) -> Dict[str, Any]:
+        return {"ok": self.approvals.resolve(request_id, approved)}
+
+    def install_tool_extension(self, source_path: str) -> Dict[str, Any]:
+        try:
+            name = install_extension(source_path, self.cfg.data_dir / "extensions")
+            self._emit("status", message=(
+                f"Installed tool extension: {name}. It runs with your user permissions when enabled."
+            ))
+            return {"ok": True, "extension": name, **self.snapshot()}
+        except Exception as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
+
+    def remove_tool_extension(self, filename: str) -> Dict[str, Any]:
+        from pathlib import Path
+
+        name = str(filename or "")
+        if Path(name).name != name or not name.endswith(".py"):
+            return {"ok": False, "error": "Invalid extension name.", **self.snapshot()}
+        target = self.cfg.data_dir / "extensions" / name
+        try:
+            target.resolve(strict=True).relative_to((self.cfg.data_dir / "extensions").resolve(strict=True))
+            target.unlink()
+            self._emit("status", message=f"Removed tool extension: {name}")
+            return {"ok": True, **self.snapshot()}
+        except FileNotFoundError:
+            return {"ok": False, "error": "Extension not found.", **self.snapshot()}
+        except (OSError, ValueError) as exc:
+            return {"ok": False, "error": str(exc), **self.snapshot()}
 
     def _activity_payload(self) -> Dict[str, Any]:
         probe = getattr(self.engine, "_probe", None)
@@ -159,6 +238,7 @@ class StudioSession:
             "experts_per_token": info.experts_per_token,
             "params": info.total_params,
             "hidden_size": info.hidden_size,
+            "context_length": info.context_length,
             "architecture": info.architecture,
             "airllm_gb": info.estimated_airllm_memory_gb,
             "disk_gb": info.estimated_disk_gb,
@@ -206,11 +286,15 @@ class StudioSession:
     def save_settings(self, data: Dict[str, Any]) -> Dict[str, Any]:
         allowed = {
             "hf_token",
+            "trust_remote_code",
             "default_temperature",
             "default_max_tokens",
             "default_top_p",
             "tools_enabled",
             "web_search_enabled",
+            "local_computer_enabled",
+            "activity_visualization",
+            "extensions_enabled",
             "compression",
             "demo_mode",
             "airllm_enabled",
@@ -230,7 +314,7 @@ class StudioSession:
         self.cfg = update_config(**patch)
         self.engine.cfg = self.cfg
         self.models.cfg = self.cfg
-        self.tools = get_default_registry(web_search=self._tools_allowed())
+        self.tools = self._build_tool_registry()
         for note in notes:
             self._emit("error", message=note)
         self._emit("status", message="Settings saved")
@@ -371,6 +455,12 @@ class StudioSession:
     # ── library ────────────────────────────────────────────
 
     def prepare(self, repo_id: str, compression: Optional[str] = None) -> Dict[str, Any]:
+        try:
+            repo_id = validate_repo_id(repo_id)
+        except ValueError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
+
         from airllm_studio.core.catalog import get_catalog_model
         from airllm_studio.core.model_meta import parse_model_info
 
@@ -403,14 +493,18 @@ class StudioSession:
         def on_error(err: str) -> None:
             self.events.put({"kind": "error", "message": err})
 
-        self.models.download_and_prepare_async(
-            repo_id,
-            on_progress=on_progress,
-            on_done=on_done,
-            on_error=on_error,
-            on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
-            compression=compression or None,
-        )
+        try:
+            self.models.download_and_prepare_async(
+                repo_id,
+                on_progress=on_progress,
+                on_done=on_done,
+                on_error=on_error,
+                on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
+                compression=compression or None,
+            )
+        except RuntimeError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
         return self.snapshot()
 
     def pause_download(self, repo_id: str) -> Dict[str, Any]:
@@ -435,19 +529,47 @@ class StudioSession:
                 }
             )
 
-        self.models.resume_download_async(
-            repo_id,
-            on_progress=on_progress,
-            on_done=lambda e: self.events.put({"kind": "prepare_done", "repo_id": e.repo_id}),
-            on_error=lambda err: self.events.put({"kind": "error", "message": err}),
-            on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
-        )
+        try:
+            self.models.resume_download_async(
+                repo_id,
+                on_progress=on_progress,
+                on_done=lambda e: self.events.put({"kind": "prepare_done", "repo_id": e.repo_id}),
+                on_error=lambda err: self.events.put({"kind": "error", "message": err}),
+                on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
+            )
+        except RuntimeError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
         return self.snapshot()
 
     def delete_download(self, repo_id: str) -> Dict[str, Any]:
+        try:
+            repo_id = validate_repo_id(repo_id)
+        except ValueError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
+
         def work() -> None:
             try:
+                engine_repo = self.engine.loaded_repo
+                if engine_repo is None and getattr(self.engine.status, "value", self.engine.status) == "loading":
+                    info = self.engine.model_info
+                    engine_repo = info.repo_id if info is not None else None
+                if engine_repo == repo_id:
+                    # AirLLM streams layers from disk. Unload the active model
+                    # before removing its shards, waiting for any generation to
+                    # stop through the engine's runtime lock.
+                    self.stop()
+                    self.engine.unload()
+                    if self.selected_repo == repo_id:
+                        self.selected_repo = None
+                    self.events.put(
+                        {"kind": "engine", "ev": "status", "message": "Model unloaded before deleting its files",
+                         "data": {"status": "unloaded", "loaded_repo": None}}
+                    )
                 summary = self.models.delete_download(repo_id, delete_cache=True)
+                if self.selected_repo == repo_id:
+                    self.selected_repo = None
                 self.events.put({"kind": "download_deleted", "summary": summary})
             except Exception as exc:
                 self.events.put({"kind": "error", "message": str(exc)})
@@ -472,9 +594,11 @@ class StudioSession:
         return {"ok": True}
 
     def add_repo(self, repo_id: str) -> Dict[str, Any]:
-        repo_id = (repo_id or "").strip()
-        if not repo_id:
-            return self.snapshot()
+        try:
+            repo_id = validate_repo_id(repo_id)
+        except ValueError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
 
         def work() -> None:
             try:
@@ -494,10 +618,14 @@ class StudioSession:
     # ── chat ───────────────────────────────────────────────
 
     def stop(self) -> Dict[str, Any]:
-        self.engine.stop_generation()
-        self.busy = False
-        self._emit("status", message="Generation stopped")
-        self._emit("gen_done", text="", stopped=True)
+        with self._state_lock:
+            if not self.busy:
+                return {"ok": False, "error": "not busy"}
+            self._cancel_requested.set()
+            self.engine.stop_generation()
+        self._emit("status", message="Stopping generation…")
+        # Keep the session busy until the worker exits. Its finally path sends
+        # gen_done, preventing a second generation from overlapping the first.
         return {"ok": True}
 
     def send(
@@ -507,18 +635,62 @@ class StudioSession:
         max_new_tokens: Optional[int] = None,
         top_p: Optional[float] = None,
         use_search: bool = False,
+        use_tools: bool = False,
     ) -> Dict[str, Any]:
         text = (text or "").strip()
         if not text or not self.active_chat_id:
             return {"ok": False, "error": "empty"}
-        if self.busy:
-            return {"ok": False, "error": "busy"}
+        with self._state_lock:
+            if self.busy:
+                return {"ok": False, "error": "busy"}
+            self.busy = True
+            self._cancel_requested.clear()
+
+        # Browser number inputs and bridge callers are not trusted to send
+        # valid finite values. Never leave the busy flag stuck on bad input.
+        import math
+
+        try:
+            requested_tokens = int(
+                max_new_tokens
+                if max_new_tokens is not None
+                else self.cfg.default_max_tokens
+            )
+        except (TypeError, ValueError, OverflowError):
+            try:
+                requested_tokens = int(self.cfg.default_max_tokens or 512)
+            except (TypeError, ValueError, OverflowError):
+                requested_tokens = 512
+
+        try:
+            requested_temperature = float(
+                temperature
+                if temperature is not None
+                else self.cfg.default_temperature
+            )
+            if not math.isfinite(requested_temperature):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            requested_temperature = 0.7
+        requested_temperature = min(2.0, max(0.0, requested_temperature))
+
+        try:
+            requested_top_p = float(
+                top_p if top_p is not None else self.cfg.default_top_p
+            )
+            if not math.isfinite(requested_top_p):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            requested_top_p = 0.9
+        requested_top_p = min(1.0, max(0.01, requested_top_p))
 
         tokens, search, notes = clamp_generation(
-            int(max_new_tokens if max_new_tokens is not None else self.cfg.default_max_tokens),
+            requested_tokens,
             bool(use_search),
             self.iap.is_entitled(),
         )
+        temperature = requested_temperature
+        top_p = requested_top_p
         for note in notes:
             self._emit("status", message=note)
 
@@ -526,6 +698,8 @@ class StudioSession:
             if self.selected_repo:
                 ok, msg = self.memory_gate()
                 if not ok:
+                    with self._state_lock:
+                        self.busy = False
                     self._emit("error", message=msg)
                     return {"ok": False, "error": msg}
                 entry = self.models.get(self.selected_repo)
@@ -535,8 +709,26 @@ class StudioSession:
                 def after_load(ev: EngineEvent) -> None:
                     self._engine_event(ev)
                     if ev.kind == "done" and ev.message == "loaded":
-                        self._start_generation(
-                            text, temperature, tokens, top_p, search
+                        with self._state_lock:
+                            cancelled = self._cancel_requested.is_set()
+                        if cancelled:
+                            self.engine.unload()
+                            with self._state_lock:
+                                self.busy = False
+                            self._emit("status", message="Model load cancelled")
+                            self._emit("gen_done", text="", stopped=True)
+                        else:
+                            self._start_generation(
+                                text, temperature, tokens, top_p, search, use_tools
+                            )
+                    elif ev.kind == "error":
+                        with self._state_lock:
+                            self.busy = False
+                        self._emit("error", message=ev.message)
+                        self._emit(
+                            "gen_done",
+                            text=f"Error: {ev.message}",
+                            stopped=False,
                         )
 
                 self.engine.load_async(
@@ -544,10 +736,12 @@ class StudioSession:
                 )
                 self._emit("status", message="Loading model, then sending…")
                 return {"ok": True, "loading": True}
+            with self._state_lock:
+                self.busy = False
             self._emit("error", message="Load a model before chatting")
             return {"ok": False, "error": "no model"}
 
-        self._start_generation(text, temperature, tokens, top_p, search)
+        self._start_generation(text, temperature, tokens, top_p, search, use_tools)
         return {"ok": True}
 
     def _start_generation(
@@ -557,7 +751,15 @@ class StudioSession:
         max_new_tokens: Optional[int],
         top_p: Optional[float],
         use_search: bool,
+        use_tools: bool = False,
     ) -> None:
+        with self._state_lock:
+            if self._cancel_requested.is_set():
+                self.busy = False
+                self._emit("gen_done", text="", stopped=True)
+                return
+            self.engine.reset_stop_request()
+            self.busy = True
         assert self.active_chat_id
         chat_id = self.active_chat_id
         self.store.add_message(chat_id, Message(role="user", content=user_text))
@@ -571,22 +773,28 @@ class StudioSession:
             max_new_tokens=int(max_new_tokens if max_new_tokens is not None else self.cfg.default_max_tokens),
             top_p=float(top_p if top_p is not None else self.cfg.default_top_p),
         )
+        self.tools = self._build_tool_registry(use_search=use_search, use_computer=use_tools)
         offer = should_offer_tools(
             user_text,
-            tools_enabled=self._tools_allowed(),
+            tools_enabled=bool(self.tools.names()),
             use_search=use_search,
+            use_computer=use_tools,
         )
 
         def work() -> None:
             try:
                 final = self._agent_loop(chat_id, gen_cfg, offer_tools=offer)
                 self.store.update_last_assistant(chat_id, final)
-                self.busy = False
-                self._emit("gen_done", text=final, stopped=False, chat_id=chat_id)
+                with self._state_lock:
+                    stopped = self._cancel_requested.is_set()
+                    self.busy = False
+                self._emit("gen_done", text=final, stopped=stopped, chat_id=chat_id)
             except Exception as exc:
-                self.busy = False
+                with self._state_lock:
+                    stopped = self._cancel_requested.is_set()
+                    self.busy = False
                 self._emit("error", message=str(exc))
-                self._emit("gen_done", text=f"Error: {exc}", stopped=False, chat_id=chat_id)
+                self._emit("gen_done", text=f"Error: {exc}", stopped=stopped, chat_id=chat_id)
 
         threading.Thread(target=work, daemon=True, name="chat-gen").start()
 
@@ -614,7 +822,7 @@ class StudioSession:
 
         text = self.engine.generate(messages, gen_cfg=gen_cfg, on_event=on_event)
 
-        if offer_tools:
+        if offer_tools and not self.engine._stop.is_set():
             calls = extract_tool_calls(text)
             if calls:
                 # Don't keep the raw tool markup as the visible answer

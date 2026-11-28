@@ -6,6 +6,9 @@ from typing import Dict, List, Optional
 
 from .base import BaseTool, ToolResult
 from .web_search import WebSearchTool
+from .web_fetch import WebFetchTool
+from .computer import ComputerTool
+from .extensions import load_extensions
 
 
 class ToolRegistry:
@@ -44,15 +47,32 @@ class ToolRegistry:
             lines.append(f"- {t.schema_hint()}")
         lines.append(
             "To call a tool, output:\n"
-            "<tool_call>\nTOOL_NAME\narguments\n</tool_call>"
+            "<tool_call>\nTOOL_NAME\nJSON_ARGUMENTS\n</tool_call>"
         )
         return "\n".join(lines)
 
 
 def get_default_registry(
     web_search: bool = True,
+    web_fetch: bool = True,
+    computer_access: bool = False,
+    approved_folders=None,
+    request_approval=None,
+    extensions_dir=None,
+    extensions_enabled: bool = False,
 ) -> ToolRegistry:
     reg = ToolRegistry()
     if web_search:
         reg.register(WebSearchTool())
+    if web_fetch:
+        reg.register(WebFetchTool())
+    if computer_access:
+        reg.register(
+            ComputerTool(
+                approved_folders=approved_folders or (lambda: []),
+                request_approval=request_approval or (lambda _title, _details: False),
+            )
+        )
+    if extensions_enabled and extensions_dir is not None:
+        load_extensions(reg, extensions_dir)
     return reg
