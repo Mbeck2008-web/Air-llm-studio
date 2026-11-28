@@ -162,6 +162,7 @@
       ["Status", m.status],
       ["Type", m.is_moe ? "Sparse MoE" : "Dense"],
       ["Layers", m.num_layers ?? "—"],
+      ["Context window", m.context_length ? `${Number(m.context_length).toLocaleString()} tokens` : "Unknown"],
       ["Parameters", m.params != null ? `${m.params}B` : "—"],
       ["Experts", m.is_moe ? `${m.experts_per_token || "?"} / ${m.num_experts || "?"}` : "—"],
       ["AirLLM peak", m.airllm_gb != null ? `~${Number(m.airllm_gb).toFixed(1)} GB` : "—"],
@@ -451,7 +452,7 @@
     } else if (ev.kind === "error") {
       $("status-line").textContent = ev.message || "Error";
       setBusy(false);
-    } else if (ev.kind === "prepare_done" || ev.kind === "download_deleted" || ev.kind === "info_ready") {
+    } else if (ev.kind === "prepare_done" || ev.kind === "download_deleted" || ev.kind === "download_paused" || ev.kind === "info_ready") {
       api.call("snapshot").then(applySnap);
     } else if (ev.kind === "hf_search") {
       $("lib-progress").textContent = ev.error || `Found ${(ev.results || []).length} models`;
