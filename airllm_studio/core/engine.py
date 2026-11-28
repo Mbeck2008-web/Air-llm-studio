@@ -175,6 +175,8 @@ class InferenceEngine:
         from airllm import AutoModel  # type: ignore
 
         kwargs: Dict[str, Any] = {}
+        if self.cfg.trust_remote_code:
+            kwargs["trust_remote_code"] = True
         if shards_path:
             kwargs["layer_shards_saving_path"] = shards_path
         if self.cfg.hf_token:
