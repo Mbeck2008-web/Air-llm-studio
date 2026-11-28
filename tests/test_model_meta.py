@@ -13,6 +13,9 @@ from airllm_studio.core.model_manager import ModelManager
 from airllm_studio.core.model_meta import (
     ModelInfo,
     disk_space_warning,
+    estimate_airllm_memory_gb,
+    estimate_full_load_memory_gb,
+    estimate_kv_cache_gb,
     parse_model_info,
 )
 
@@ -109,6 +112,39 @@ class TestCheckpointAwareMetadata(unittest.TestCase):
         )
         self.assertTrue(info.is_moe)
         self.assertEqual(info.intermediate_size, 256)
+
+    def test_long_context_memory_estimate_includes_kv_cache(self) -> None:
+        base = dict(
+            repo_id="example-org/long-context-model",
+            num_layers=32,
+            hidden_size=4096,
+            num_attention_heads=32,
+            num_key_value_heads=8,
+            intermediate_size=11008,
+            total_params=7.0,
+            dtype="int4",
+        )
+        short = ModelInfo(**base, context_length=4096)
+        long = ModelInfo(**base, context_length=131072)
+
+        short_kv = estimate_kv_cache_gb(short)
+        long_kv = estimate_kv_cache_gb(long)
+
+        self.assertGreater(long_kv, 15.0)
+        self.assertAlmostEqual(
+            long_kv - short_kv,
+            15.5,
+            delta=0.1,
+        )
+        # KV cache remains FP16/BF16-sized even when the checkpoint weights are 4-bit.
+        self.assertGreater(
+            estimate_full_load_memory_gb(long),
+            estimate_full_load_memory_gb(short) + 15.0,
+        )
+        self.assertGreater(
+            estimate_airllm_memory_gb(long),
+            estimate_airllm_memory_gb(short) + 15.0,
+        )
 
     def test_unknown_size_does_not_apply_a_fake_ten_gb_blocker(self) -> None:
         ok, message = disk_space_warning(
