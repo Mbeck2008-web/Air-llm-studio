@@ -20,7 +20,7 @@ from airllm_studio.core.chat_store import ChatStore, Message
 from airllm_studio.core.config import AppConfig, get_config, update_config
 from airllm_studio.core.engine import EngineEvent, GenerationConfig, InferenceEngine
 from airllm_studio.core.engine import extract_tool_calls
-from airllm_studio.core.model_manager import ModelManager
+from airllm_studio.core.model_manager import ModelManager, validate_repo_id
 from airllm_studio.core.model_meta import ModelInfo, can_load_without_airllm
 from airllm_studio.core.tools_policy import (
     CONSERVATIVE_TOOL_PROMPT,
@@ -375,6 +375,12 @@ class StudioSession:
     # ── library ────────────────────────────────────────────
 
     def prepare(self, repo_id: str, compression: Optional[str] = None) -> Dict[str, Any]:
+        try:
+            repo_id = validate_repo_id(repo_id)
+        except ValueError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
+
         from airllm_studio.core.catalog import get_catalog_model
         from airllm_studio.core.model_meta import parse_model_info
 
@@ -476,9 +482,11 @@ class StudioSession:
         return {"ok": True}
 
     def add_repo(self, repo_id: str) -> Dict[str, Any]:
-        repo_id = (repo_id or "").strip()
-        if not repo_id:
-            return self.snapshot()
+        try:
+            repo_id = validate_repo_id(repo_id)
+        except ValueError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
 
         def work() -> None:
             try:
@@ -525,11 +533,48 @@ class StudioSession:
             self.busy = True
             self._cancel_requested.clear()
 
+        # Browser number inputs and bridge callers are not trusted to send
+        # valid finite values. Never leave the busy flag stuck on bad input.
+        import math
+
+        try:
+            requested_tokens = int(
+                max_new_tokens
+                if max_new_tokens is not None
+                else self.cfg.default_max_tokens
+            )
+        except (TypeError, ValueError, OverflowError):
+            requested_tokens = int(self.cfg.default_max_tokens or 512)
+
+        try:
+            requested_temperature = float(
+                temperature
+                if temperature is not None
+                else self.cfg.default_temperature
+            )
+            if not math.isfinite(requested_temperature):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            requested_temperature = 0.7
+        requested_temperature = min(2.0, max(0.0, requested_temperature))
+
+        try:
+            requested_top_p = float(
+                top_p if top_p is not None else self.cfg.default_top_p
+            )
+            if not math.isfinite(requested_top_p):
+                raise ValueError
+        except (TypeError, ValueError, OverflowError):
+            requested_top_p = 0.9
+        requested_top_p = min(1.0, max(0.01, requested_top_p))
+
         tokens, search, notes = clamp_generation(
-            int(max_new_tokens if max_new_tokens is not None else self.cfg.default_max_tokens),
+            requested_tokens,
             bool(use_search),
             self.iap.is_entitled(),
         )
+        temperature = requested_temperature
+        top_p = requested_top_p
         for note in notes:
             self._emit("status", message=note)
 
@@ -563,6 +608,12 @@ class StudioSession:
                     elif ev.kind == "error":
                         with self._state_lock:
                             self.busy = False
+                        self._emit("error", message=ev.message)
+                        self._emit(
+                            "gen_done",
+                            text=f"Error: {ev.message}",
+                            stopped=False,
+                        )
 
                 self.engine.load_async(
                     self.selected_repo, info=info, shards_path=shards, on_event=after_load
