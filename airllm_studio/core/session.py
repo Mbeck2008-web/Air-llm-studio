@@ -544,7 +544,10 @@ class StudioSession:
                 else self.cfg.default_max_tokens
             )
         except (TypeError, ValueError, OverflowError):
-            requested_tokens = int(self.cfg.default_max_tokens or 512)
+            try:
+                requested_tokens = int(self.cfg.default_max_tokens or 512)
+            except (TypeError, ValueError, OverflowError):
+                requested_tokens = 512
 
         try:
             requested_temperature = float(
