@@ -571,6 +571,35 @@ class ModelManager:
         if hub_gb and hub_gb > 0:
             download_gb = hub_gb
 
+        # Re-check using the repository's actual aggregate file size where
+        # available. The earlier catalog/config estimate is only advisory and
+        # can be badly wrong for quantized checkpoints or sparse MoE models.
+        free_gb = free_disk_gb(self.cfg.data_dir)
+        required_gb = download_gb * 2.2
+        if free_gb < required_gb:
+            message = (
+                f"Not enough disk space for {repo_id}: about {free_gb:.1f} GB "
+                f"free, but preparation may need about {required_gb:.1f} GB "
+                f"for the downloaded weights and AirLLM shards. Nothing was "
+                f"downloaded. Free space or choose a smaller checkpoint."
+            )
+            prog(message, 0.02, total_gb=download_gb)
+            raise RuntimeError(message)
+        if free_gb < required_gb * 1.3:
+            prog(
+                f"Low disk headroom: about {free_gb:.1f} GB free; "
+                f"preparation may need about {required_gb:.1f} GB.",
+                0.02,
+                total_gb=download_gb,
+            )
+        else:
+            prog(
+                f"Disk preflight passed: about {free_gb:.1f} GB free; "
+                f"estimated preparation need is {required_gb:.1f} GB.",
+                0.02,
+                total_gb=download_gb,
+            )
+
         final_gb = download_gb
         if use_compression == "4bit":
             final_gb = download_gb * 0.35
