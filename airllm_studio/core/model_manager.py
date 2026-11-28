@@ -335,14 +335,10 @@ class ModelManager:
             if flag is None:
                 flag = threading.Event()
                 self._pause_flags[repo_id] = flag
+        # The worker owns the transition to "paused". Advertising that state
+        # before it exits lets the UI offer Resume while the old worker still
+        # owns this repo's cache and shard directory.
         flag.set()
-        self.jobs.update(repo_id, status="paused")
-        with self._lock:
-            e = self._entries.get(repo_id)
-            if e and e.status in ("downloading", "preparing"):
-                e.status = "paused"
-                e.updated_at = _now_iso()
-                self._save()
 
     def resume_download_async(
         self,
@@ -353,6 +349,7 @@ class ModelManager:
         on_paused: Optional[Callable[[str], None]] = None,
     ) -> Optional[threading.Thread]:
         """Resume a paused/incomplete job (HF cache is reused)."""
+        repo_id = validate_repo_id(repo_id)
         job = self.jobs.get(repo_id)
         if not job:
             return None
@@ -414,6 +411,7 @@ class ModelManager:
         flag = threading.Event()
 
         def work() -> None:
+            paused = False
             try:
                 entry = self.download_and_prepare(
                     repo_id,
@@ -433,14 +431,7 @@ class ModelManager:
                     e.updated_at = _now_iso()
                     self._entries[repo_id] = e
                     self._save()
-                if on_paused:
-                    on_paused(repo_id)
-                elif on_progress:
-                    _emit(
-                        on_progress,
-                        f"Paused — resume anytime (cache kept for {repo_id})",
-                        -1,
-                    )
+                paused = True
             except Exception as exc:
                 tb = traceback.format_exc()
                 self.jobs.update(repo_id, status="error", error=str(exc))
@@ -457,6 +448,17 @@ class ModelManager:
                 with self._lock:
                     if self._active_threads.get(repo_id) is threading.current_thread():
                         self._active_threads.pop(repo_id, None)
+            # Publish paused only after the old worker has relinquished the
+            # per-repository worker slot, so immediate Resume is safe.
+            if paused:
+                if on_paused:
+                    on_paused(repo_id)
+                elif on_progress:
+                    _emit(
+                        on_progress,
+                        f"Paused — resume anytime (cache kept for {repo_id})",
+                        -1,
+                    )
 
         # Register the pause flag, job and worker atomically. This prevents
         # two simultaneous requests from replacing each other's Event.
