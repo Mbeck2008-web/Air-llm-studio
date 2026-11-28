@@ -112,7 +112,7 @@ class StudioSession:
         )
 
     def _computer_tools_allowed(self) -> bool:
-        return bool(self.cfg.tools_enabled and self.cfg.local_computer_enabled)
+        return bool(self.can_use("tools") and self.cfg.tools_enabled and self.cfg.local_computer_enabled)
 
     def _build_tool_registry(self, *, use_search: bool = False, use_computer: bool = False):
         return get_default_registry(
@@ -122,7 +122,7 @@ class StudioSession:
             approved_folders=lambda: list(self.cfg.approved_folders or []),
             request_approval=self.approvals.request,
             extensions_dir=self.cfg.data_dir / "extensions",
-            extensions_enabled=bool(use_computer and self.cfg.tools_enabled and self.cfg.extensions_enabled),
+            extensions_enabled=bool(use_computer and self.can_use("tools") and self.cfg.tools_enabled and self.cfg.extensions_enabled),
         )
 
     def add_access_folder(self, folder: str) -> Dict[str, Any]:
