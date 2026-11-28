@@ -413,14 +413,18 @@ class StudioSession:
         def on_error(err: str) -> None:
             self.events.put({"kind": "error", "message": err})
 
-        self.models.download_and_prepare_async(
-            repo_id,
-            on_progress=on_progress,
-            on_done=on_done,
-            on_error=on_error,
-            on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
-            compression=compression or None,
-        )
+        try:
+            self.models.download_and_prepare_async(
+                repo_id,
+                on_progress=on_progress,
+                on_done=on_done,
+                on_error=on_error,
+                on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
+                compression=compression or None,
+            )
+        except RuntimeError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
         return self.snapshot()
 
     def pause_download(self, repo_id: str) -> Dict[str, Any]:
@@ -445,18 +449,44 @@ class StudioSession:
                 }
             )
 
-        self.models.resume_download_async(
-            repo_id,
-            on_progress=on_progress,
-            on_done=lambda e: self.events.put({"kind": "prepare_done", "repo_id": e.repo_id}),
-            on_error=lambda err: self.events.put({"kind": "error", "message": err}),
-            on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
-        )
+        try:
+            self.models.resume_download_async(
+                repo_id,
+                on_progress=on_progress,
+                on_done=lambda e: self.events.put({"kind": "prepare_done", "repo_id": e.repo_id}),
+                on_error=lambda err: self.events.put({"kind": "error", "message": err}),
+                on_paused=lambda rid: self.events.put({"kind": "download_paused", "repo_id": rid}),
+            )
+        except RuntimeError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
         return self.snapshot()
 
     def delete_download(self, repo_id: str) -> Dict[str, Any]:
+        try:
+            repo_id = validate_repo_id(repo_id)
+        except ValueError as exc:
+            self._emit("error", message=str(exc))
+            return {"ok": False, "error": str(exc), **self.snapshot()}
+
         def work() -> None:
             try:
+                engine_repo = self.engine.loaded_repo
+                if engine_repo is None and getattr(self.engine.status, "value", self.engine.status) == "loading":
+                    info = self.engine.model_info
+                    engine_repo = info.repo_id if info is not None else None
+                if engine_repo == repo_id:
+                    # AirLLM streams layers from disk. Unload the active model
+                    # before removing its shards, waiting for any generation to
+                    # stop through the engine's runtime lock.
+                    self.stop()
+                    self.engine.unload()
+                    if self.selected_repo == repo_id:
+                        self.selected_repo = None
+                    self.events.put(
+                        {"kind": "engine", "ev": "status", "message": "Model unloaded before deleting its files",
+                         "data": {"status": "unloaded", "loaded_repo": None}}
+                    )
                 summary = self.models.delete_download(repo_id, delete_cache=True)
                 self.events.put({"kind": "download_deleted", "summary": summary})
             except Exception as exc:
