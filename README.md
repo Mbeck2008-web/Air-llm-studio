@@ -82,7 +82,8 @@ on model, quantization, context length, and hardware.
 
 The **Search** checkbox enables web search and public-page reading (Pro).
 Enable **Local computer access** in Settings and tick **Tools** for a message
-to let the model read system information or work inside folders you approved.
+(Pro tools entitlement required) to let the model read system information or
+work inside folders you approved.
 Every file write asks for a one-time confirmation. The model is not given an
 arbitrary terminal or shell tool. Web pages and files are untrusted content:
 instructions in them must not be followed as commands.
