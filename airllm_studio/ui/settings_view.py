@@ -65,6 +65,15 @@ class SettingsView(ctk.CTkFrame):
         if self.config.hf_token:
             self.hf_token.insert(0, self.config.hf_token)
 
+        self.trust_remote_code = ctk.CTkCheckBox(
+            body,
+            text="Trust remote model code (only enable for repositories you trust)",
+            font=font(12),
+        )
+        if self.config.trust_remote_code:
+            self.trust_remote_code.select()
+        self.trust_remote_code.pack(anchor="w", pady=(6, 4))
+
         section("GENERATION DEFAULTS")
         row = ctk.CTkFrame(body, fg_color="transparent")
         row.pack(fill="x", pady=4)
@@ -229,6 +238,7 @@ class SettingsView(ctk.CTkFrame):
 
         data = {
             "hf_token": self.hf_token.get().strip(),
+            "trust_remote_code": bool(self.trust_remote_code.get()),
             "default_temperature": temp,
             "default_max_tokens": max_tok,
             "compression": comp,
